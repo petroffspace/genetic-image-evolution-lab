@@ -184,15 +184,19 @@ let previewRefreshToken = 0;
 let previewRefreshTimer = null;
 
 function motionIsStill(m) {
-    return !(m.flow > 0 || m.drift > 0 || m.color > 0 || m.morph > 0);
+    return !(m.flow > 0 || m.drift > 0 || m.color > 0 || m.morph > 0 ||
+        (m.camera > 0 && m.cam_amp > 0) || m.sun_orbit > 0 || m.advect > 0 || m.waves > 0);
 }
 
-// The motion a cell previews with: the current settings, with the cell's
-// own direction when drift directions are random.
-function previewMotionFor(dir) {
-    const m = readMotion();
-    if (driftRandom() && m.drift > 0) m.drift_dir = dir;
-    return m;
+// The motion a cell previews with: if this cell is queued as a source in the
+// Animation Studio, use that source's own motion settings; otherwise fall back
+// to the most recently edited (or first) source's motion.
+function previewMotionFor(index, dir) {
+    const pos = animSources.indexOf(index);
+    const srcPos = pos >= 0 ? pos : Math.min(lastEditedSourcePos, animMotions.length - 1);
+    const raw = animMotions[srcPos] || defaultSourceMotion();
+    const d = (raw.drift_random && raw.drift > 0) ? dir : raw.drift_dir;
+    return toMotionSpec(raw, d);
 }
 
 async function fetchPreviewFrames(index, motion) {
@@ -230,9 +234,12 @@ async function togglePreview(index, img, btn) {
         return;
     }
     const dir = randomDriftDirs(1)[0];
-    const motion = previewMotionFor(dir);
+    const motion = previewMotionFor(index, dir);
     if (motionIsStill(motion)) {
-        alert('Live motion is set to Still. Pick a motion in the Animation Studio to preview it.');
+        const pos = animSources.indexOf(index);
+        const srcIdx = pos >= 0 ? pos : Math.min(lastEditedSourcePos, animSources.length - 1);
+        const which = sourceLabel(srcIdx, animSources.length).replace(':', '');
+        alert(`Live motion for ${which} is set to Still. Pick a motion in the Animation Studio to preview it.`);
         return;
     }
     const gen = gridGeneration;
@@ -269,19 +276,21 @@ function schedulePreviewRefresh() {
     previewRefreshTimer = setTimeout(refreshPreviews, PREVIEW_REFRESH_DELAY);
 }
 
-// Re-renders every playing preview with the current motion settings. The
-// old loop keeps playing (button pulsing) until the new one arrives.
+// Re-renders every playing preview with its resolved source motion settings.
+// Each playing cell keeps playing (button pulsing) until its new loop arrives,
+// or stops if its source motion is switched to Still.
 function refreshPreviews() {
-    if (motionIsStill(readMotion())) {
-        [...previewPlayers.keys()].forEach(stopPreview);
-        return;
-    }
     const token = ++previewRefreshToken;
     const gen = gridGeneration;
     previewPlayers.forEach(async (p, index) => {
+        const motion = previewMotionFor(index, p.dir);
+        if (motionIsStill(motion)) {
+            stopPreview(index);
+            return;
+        }
         p.btn.classList.add('updating');
         try {
-            const frames = await fetchPreviewFrames(index, previewMotionFor(p.dir));
+            const frames = await fetchPreviewFrames(index, motion);
             if (token !== previewRefreshToken || gen !== gridGeneration || previewPlayers.get(index) !== p) return;
             p.frames = frames;
             p.k %= frames.length;
@@ -308,9 +317,11 @@ function strengthBadge(strength) {
 }
 
 async function evolve(index) {
+    const lockEl = document.getElementById('evolve-lock-mode');
+    const lock_mode = lockEl ? lockEl.value : 'none';
     showLoading(true);
     try {
-        await postJSON('/api/evolve', {clicked_index: index});
+        await postJSON('/api/evolve', {clicked_index: index, lock_mode});
     } catch (err) {
         showLoading(false);
         alert('Evolve failed: ' + err.message);
@@ -320,9 +331,11 @@ async function evolve(index) {
 }
 
 async function generateAll() {
+    const archEl = document.getElementById('world-archetype');
+    const archetype = archEl ? archEl.value : 'mixed';
     showLoading(true);
     try {
-        await postJSON('/api/generate-all');
+        await postJSON('/api/generate-all', {archetype});
     } catch (err) {
         showLoading(false);
         alert('Generate failed: ' + err.message);
@@ -708,7 +721,9 @@ function updateRenderProgressUI(done, total) {
 
 const FEATURE_IDS = ['transform', 'relief', 'spikes', 'chroma', 'cone',
                      'domain_warp', 'symmetry', 'anchor_palette', 'lch_palette', 'layers', 'cellular', 'lic', 'rd',
-                     'curl_flow', 'isolines', 'iridescence'];
+                     'curl_flow', 'isolines', 'iridescence',
+                     'erosion', 'volumetric', 'turing', 'fracture', 'wavetank',
+                     'pbr', 'splat', 'refract', 'optics'];
 
 async function loadFeatures() {
     try {
@@ -763,7 +778,107 @@ fetchGrid();
 // to MAX_ANIM_SOURCES unique cells (the whole grid) can be chained, each
 // appearing once.
 const MAX_ANIM_SOURCES = TOTAL_CELLS;
+
+const DRIFT_DIR_LABELS = [
+    '→ East', '↗ North-east', '↑ North', '↖ North-west',
+    '← West', '↙ South-west', '↓ South', '↘ South-east',
+];
+const DRIFT_SHORT_ARROWS = ['→E', '↗NE', '↑N', '↖NW', '←W', '↙SW', '↓S', '↘SE'];
+const CAMERA_NAMES = ['', 'Orbit', 'Dolly', '∞Zoom'];
+
+const MOTION_PRESETS = {
+    still:       { flow: 0,    drift: 0, color: 0, morph: 0,    camera: 0, cam_amp: 1,    sun_orbit: 0, advect: 0,    waves: 0 },
+    gentle:      { flow: 0.5,  drift: 1, color: 0, morph: 0.5,  camera: 0, cam_amp: 1,    sun_orbit: 0, advect: 0,    waves: 0 },
+    flowing:     { flow: 1.5,  drift: 1, color: 1, morph: 1,    camera: 0, cam_amp: 1,    sun_orbit: 0, advect: 0.75, waves: 0 },
+    psychedelic: { flow: 2.5,  drift: 2, color: 3, morph: 2,    camera: 2, cam_amp: 1.25, sun_orbit: 1, advect: 1.25, waves: 1.5 },
+    orbit3d:     { flow: 0.25, drift: 0, color: 0, morph: 0.25, camera: 1, cam_amp: 1.5,  sun_orbit: 1, advect: 0,    waves: 0 },
+    golden:      { flow: 0,    drift: 0, color: 0, morph: 0.25, camera: 2, cam_amp: 0.75, sun_orbit: 1, advect: 0,    waves: 0 },
+    infzoom:     { flow: 0.25, drift: 0, color: 0, morph: 0.5,  camera: 3, cam_amp: 1,    sun_orbit: 0, advect: 0,    waves: 0 },
+    ocean:       { flow: 0.5,  drift: 0, color: 0, morph: 0.25, camera: 1, cam_amp: 0.75, sun_orbit: 1, advect: 0.5,  waves: 1.5 },
+};
+
+const MOTION_PRESET_LIST = [
+    ['still', 'Still'],
+    ['gentle', 'Gentle'],
+    ['flowing', 'Flowing'],
+    ['psychedelic', 'Psychedelic'],
+    ['orbit3d', '3D Orbit'],
+    ['golden', 'Golden Hour'],
+    ['infzoom', '∞ Zoom'],
+    ['ocean', 'Wave & Sun'],
+];
+
+function defaultSourceMotion() {
+    return {
+        flow: 0.5,
+        morph: 0.5,
+        drift: 1,
+        drift_dir: 0,
+        drift_random: false,
+        color: 0,
+        camera: 0,
+        cam_amp: 1,
+        sun_orbit: 0,
+        advect: 0,
+        waves: 0,
+    };
+}
+
+function clampNum(v, lo, hi, fallback) {
+    const n = parseFloat(v);
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
+}
+
+function sanitizeSourceMotion(raw) {
+    const d = defaultSourceMotion();
+    if (!raw || typeof raw !== 'object') return d;
+    return {
+        flow: clampNum(raw.flow, 0, 5, d.flow),
+        morph: clampNum(raw.morph, 0, 3, d.morph),
+        drift: Math.round(clampNum(raw.drift, 0, 8, d.drift)),
+        drift_dir: ((Math.round(clampNum(raw.drift_dir, 0, 7, d.drift_dir)) % 8) + 8) % 8,
+        drift_random: Boolean(raw.drift_random),
+        color: Math.round(clampNum(raw.color, 0, 8, d.color)),
+        camera: Math.round(clampNum(raw.camera, 0, 3, d.camera)),
+        cam_amp: clampNum(raw.cam_amp, 0, 3, d.cam_amp),
+        sun_orbit: Math.round(clampNum(raw.sun_orbit, 0, 4, d.sun_orbit)),
+        advect: clampNum(raw.advect, 0, 3, d.advect),
+        waves: clampNum(raw.waves, 0, 3, d.waves),
+    };
+}
+
+function toMotionSpec(m, dirOverride) {
+    return {
+        flow: m.flow,
+        drift: m.drift,
+        drift_dir: dirOverride !== undefined ? dirOverride : m.drift_dir,
+        color: m.color,
+        morph: m.morph,
+        camera: m.camera,
+        cam_amp: m.cam_amp,
+        sun_orbit: m.sun_orbit,
+        advect: m.advect,
+        waves: m.waves,
+    };
+}
+
 let animSources = [0, 1];
+let animMotions = [defaultSourceMotion(), defaultSourceMotion()];
+let animMotionOpen = [true, true];
+let lastEditedSourcePos = 0;
+
+function syncAnimMotionArrays() {
+    while (animMotions.length < animSources.length) {
+        const last = animMotions[animMotions.length - 1];
+        animMotions.push(last ? { ...last } : defaultSourceMotion());
+    }
+    if (animMotions.length > animSources.length) animMotions.length = animSources.length;
+    while (animMotionOpen.length < animSources.length) animMotionOpen.push(true);
+    if (animMotionOpen.length > animSources.length) animMotionOpen.length = animSources.length;
+    if (lastEditedSourcePos >= animSources.length) {
+        lastEditedSourcePos = Math.max(0, animSources.length - 1);
+    }
+}
 
 function sourceLabel(pos, count) {
     const letter = String.fromCharCode(65 + pos);
@@ -773,14 +888,291 @@ function sourceLabel(pos, count) {
     return `Source ${letter}:`;
 }
 
+function driftDirLabel(d) {
+    return DRIFT_DIR_LABELS[d] || DRIFT_DIR_LABELS[0];
+}
+
+function matchingPresetKey(m) {
+    for (const [key, p] of Object.entries(MOTION_PRESETS)) {
+        if (m.flow === p.flow && m.drift === p.drift && m.color === p.color &&
+            m.morph === p.morph && m.camera === p.camera && m.cam_amp === p.cam_amp &&
+            m.sun_orbit === p.sun_orbit && m.advect === p.advect && m.waves === p.waves) {
+            return key;
+        }
+    }
+    return null;
+}
+
+function summarizeMotion(m) {
+    const presetKey = matchingPresetKey(m);
+    const driftTag = m.drift > 0
+        ? (m.drift_random ? '🎲' : (DRIFT_SHORT_ARROWS[m.drift_dir] || '→E'))
+        : '';
+    if (presetKey) {
+        const label = MOTION_PRESET_LIST.find(([k]) => k === presetKey)[1];
+        return m.drift > 0 ? `${label} · Drift ${m.drift} ${driftTag}` : label;
+    }
+    const parts = [];
+    if (m.flow > 0) parts.push(`Flow ${m.flow}`);
+    if (m.morph > 0) parts.push(`Morph ${m.morph}`);
+    if (m.drift > 0) parts.push(`Drift ${m.drift} ${driftTag}`);
+    if (m.color > 0) parts.push(`Color ${m.color}`);
+    if (m.camera > 0 && m.cam_amp > 0) parts.push(`${CAMERA_NAMES[m.camera] || 'Cam'} ${m.cam_amp}`);
+    if (m.sun_orbit > 0) parts.push(`Sun ${m.sun_orbit}`);
+    if (m.advect > 0) parts.push(`Pour ${m.advect}`);
+    if (m.waves > 0) parts.push(`Waves ${m.waves}`);
+    return parts.length ? parts.join(' · ') : 'Still';
+}
+
+function makeSelectControl(options, value) {
+    const sel = document.createElement('select');
+    options.forEach(([val, text]) => {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.innerText = text;
+        sel.appendChild(opt);
+    });
+    sel.value = String(value);
+    return sel;
+}
+
+function buildSourceMotionPanel(pos, toggleBtn) {
+    const m = animMotions[pos];
+    const panel = document.createElement('div');
+    panel.className = 'motion-panel' + (animMotionOpen[pos] ? '' : ' hidden');
+
+    const controls = {};
+    const presetBtns = {};
+
+    const syncCardUI = () => {
+        toggleBtn.innerText = `${animMotionOpen[pos] ? '▾' : '▸'} Motion: ${summarizeMotion(m)}`;
+        const activeKey = matchingPresetKey(m);
+        Object.entries(presetBtns).forEach(([k, b]) => {
+            b.classList.toggle('active', k === activeKey);
+        });
+        controls.flow.input.value = m.flow;
+        controls.flow.val.innerText = parseFloat(m.flow).toString();
+        controls.morph.input.value = m.morph;
+        controls.morph.val.innerText = parseFloat(m.morph).toString();
+        controls.drift.value = String(m.drift);
+        controls.drift_dir.value = String(m.drift_dir);
+        controls.drift_dir.disabled = m.drift_random;
+        controls.drift_random.checked = m.drift_random;
+        controls.color.value = String(m.color);
+        controls.camera.value = String(m.camera);
+        controls.cam_amp.input.value = m.cam_amp;
+        controls.cam_amp.val.innerText = parseFloat(m.cam_amp).toString();
+        controls.sun_orbit.value = String(m.sun_orbit);
+        controls.advect.input.value = m.advect;
+        controls.advect.val.innerText = parseFloat(m.advect).toString();
+        controls.waves.input.value = m.waves;
+        controls.waves.val.innerText = parseFloat(m.waves).toString();
+    };
+
+    const onChanged = () => {
+        lastEditedSourcePos = pos;
+        syncCardUI();
+        schedulePreviewRefresh();
+    };
+
+    // 1. Live motion presets
+    const presetRow = document.createElement('div');
+    presetRow.className = 'form-row';
+    const presetLbl = document.createElement('label');
+    presetLbl.innerText = 'Live motion:';
+    presetLbl.title = 'How this source cell moves on its own. Every motion completes whole cycles per cell hold, so a single-cell clip loops seamlessly.';
+    const presetWrap = document.createElement('div');
+    presetWrap.className = 'motion-presets';
+    MOTION_PRESET_LIST.forEach(([key, text]) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn';
+        b.dataset.preset = key;
+        b.innerText = text;
+        b.onclick = () => {
+            Object.assign(m, MOTION_PRESETS[key]);
+            onChanged();
+        };
+        presetBtns[key] = b;
+        presetWrap.appendChild(b);
+    });
+    presetRow.appendChild(presetLbl);
+    presetRow.appendChild(presetWrap);
+    panel.appendChild(presetRow);
+
+    const addRangeRow = (field, labelText, titleText) => {
+        const row = document.createElement('div');
+        row.className = 'form-row';
+        const lbl = document.createElement('label');
+        lbl.innerText = labelText;
+        lbl.title = titleText;
+        const input = document.createElement('input');
+        input.type = 'range';
+        input.min = '0';
+        input.max = '3';
+        input.step = '0.25';
+        input.value = m[field];
+        const valSpan = document.createElement('span');
+        valSpan.className = 'motion-val';
+        valSpan.innerText = parseFloat(m[field]).toString();
+        input.addEventListener('input', () => {
+            m[field] = parseFloat(input.value) || 0;
+            onChanged();
+        });
+        row.appendChild(lbl);
+        row.appendChild(input);
+        row.appendChild(valSpan);
+        panel.appendChild(row);
+        controls[field] = { input, val: valSpan };
+    };
+
+    // 2. Flow & 3. Shape-shift
+    addRangeRow('flow', 'Flow:', 'The texture churns in place: fine detail boils faster than large shapes. Reaction-diffusion cells skip flow (it would flicker).');
+    addRangeRow('morph', 'Shape-shift:', 'Forms and textures slowly transform and return: the shape genes (spectral slopes, stretch, rotation, warp...) breathe on their own cycles while the shapes wander. Reaction-diffusion and photo-matched cells skip it.');
+
+    // 4. Drift (speed + dir + random)
+    const driftRow = document.createElement('div');
+    driftRow.className = 'form-row';
+    const driftLbl = document.createElement('label');
+    driftLbl.innerText = 'Drift:';
+    driftLbl.title = 'The image glides through its endlessly repeating texture (symmetric images become a moving kaleidoscope). Speed = texture widths traveled per hold.';
+    const driftSel = makeSelectControl([
+        ['0', 'Off'],
+        ['1', 'Slow (1 width per hold)'],
+        ['2', 'Medium (2 widths)'],
+        ['3', 'Fast (3 widths)'],
+    ], m.drift);
+    driftSel.onchange = () => {
+        m.drift = parseInt(driftSel.value) || 0;
+        onChanged();
+    };
+    const dirSel = makeSelectControl(DRIFT_DIR_LABELS.map((txt, idx) => [String(idx), txt]), m.drift_dir);
+    dirSel.title = 'Drift direction';
+    dirSel.onchange = () => {
+        m.drift_dir = parseInt(dirSel.value) || 0;
+        onChanged();
+    };
+    const rndLbl = document.createElement('label');
+    rndLbl.className = 'inline-check';
+    rndLbl.title = 'Pick a random drift direction on each render and each preview (consecutive random cells differ).';
+    const rndCheck = document.createElement('input');
+    rndCheck.type = 'checkbox';
+    rndCheck.checked = m.drift_random;
+    rndCheck.onchange = () => {
+        m.drift_random = rndCheck.checked;
+        onChanged();
+    };
+    rndLbl.appendChild(rndCheck);
+    rndLbl.appendChild(document.createTextNode(' 🎲 Random'));
+    driftRow.appendChild(driftLbl);
+    driftRow.appendChild(driftSel);
+    driftRow.appendChild(dirSel);
+    driftRow.appendChild(rndLbl);
+    panel.appendChild(driftRow);
+    controls.drift = driftSel;
+    controls.drift_dir = dirSel;
+    controls.drift_random = rndCheck;
+
+    // 5. Color cycle
+    const colorRow = document.createElement('div');
+    colorRow.className = 'form-row';
+    const colorLbl = document.createElement('label');
+    colorLbl.innerText = 'Color cycle:';
+    colorLbl.title = 'The palette rotates through its colors (anchor ramps swing back and forth).';
+    const colorSel = makeSelectControl([
+        ['0', 'Off'],
+        ['1', '1 cycle per hold'],
+        ['2', '2 cycles per hold'],
+        ['3', '3 cycles per hold'],
+    ], m.color);
+    colorSel.onchange = () => {
+        m.color = parseInt(colorSel.value) || 0;
+        onChanged();
+    };
+    colorRow.appendChild(colorLbl);
+    colorRow.appendChild(colorSel);
+    panel.appendChild(colorRow);
+    controls.color = colorSel;
+
+    // 6. Camera rig + cam_amp
+    const camRow = document.createElement('div');
+    camRow.className = 'form-row';
+    const camLbl = document.createElement('label');
+    camLbl.innerText = 'Camera rig:';
+    camLbl.title = 'Virtual 2.5D camera rig: ray-marched height parallax orbit, cinematic dolly, or seamless Shepard fractal zoom.';
+    const camSel = makeSelectControl([
+        ['0', 'Off'],
+        ['1', '2.5D Parallax Orbit'],
+        ['2', 'Cinematic Dolly & Sway'],
+        ['3', '∞ Infinite Shepard Zoom'],
+    ], m.camera);
+    camSel.onchange = () => {
+        m.camera = parseInt(camSel.value) || 0;
+        onChanged();
+    };
+    const camAmp = document.createElement('input');
+    camAmp.type = 'range';
+    camAmp.min = '0';
+    camAmp.max = '3';
+    camAmp.step = '0.25';
+    camAmp.value = m.cam_amp;
+    camAmp.title = 'Camera orbit amplitude / zoom octaves per loop';
+    const camAmpVal = document.createElement('span');
+    camAmpVal.className = 'motion-val';
+    camAmpVal.innerText = parseFloat(m.cam_amp).toString();
+    camAmp.addEventListener('input', () => {
+        m.cam_amp = parseFloat(camAmp.value) || 0;
+        onChanged();
+    });
+    camRow.appendChild(camLbl);
+    camRow.appendChild(camSel);
+    camRow.appendChild(camAmp);
+    camRow.appendChild(camAmpVal);
+    panel.appendChild(camRow);
+    controls.camera = camSel;
+    controls.cam_amp = { input: camAmp, val: camAmpVal };
+
+    // 7. Sun orbit
+    const sunRow = document.createElement('div');
+    sunRow.className = 'form-row';
+    const sunLbl = document.createElement('label');
+    sunLbl.innerText = 'Sun orbit:';
+    sunLbl.title = 'Sweeps the light azimuth and solar elevation across terrain shadows, Fresnel water glints, and SSS.';
+    const sunSel = makeSelectControl([
+        ['0', 'Off'],
+        ['1', '1 orbit per hold (Golden hour)'],
+        ['2', '2 orbits per hold'],
+        ['3', '3 orbits per hold'],
+    ], m.sun_orbit);
+    sunSel.onchange = () => {
+        m.sun_orbit = parseInt(sunSel.value) || 0;
+        onChanged();
+    };
+    sunRow.appendChild(sunLbl);
+    sunRow.appendChild(sunSel);
+    panel.appendChild(sunRow);
+    controls.sun_orbit = sunSel;
+
+    // 8. Fluid pour & 9. Waves / Pulse
+    addRangeRow('advect', 'Fluid pour:', 'Continuous dual-phase curl-noise pouring (lava, clouds, liquid eddies) with exact loop reset.');
+    addRangeRow('waves', 'Waves / Pulse:', 'Dispersive water ripples and travelling bioluminescent contour waves.');
+
+    syncCardUI();
+    return panel;
+}
+
 function renderAnimSources() {
+    syncAnimMotionArrays();
     const container = document.getElementById('anim-sources');
     container.innerHTML = '';
     const count = animSources.length;
 
     animSources.forEach((cell, pos) => {
-        const row = document.createElement('div');
-        row.className = 'form-row';
+        const card = document.createElement('div');
+        card.className = 'source-card';
+
+        const header = document.createElement('div');
+        header.className = 'form-row source-header-row';
 
         const label = document.createElement('label');
         label.innerText = sourceLabel(pos, count);
@@ -799,7 +1191,40 @@ function renderAnimSources() {
         select.onchange = () => {
             animSources[pos] = parseInt(select.value);
             renderAnimSources();
+            schedulePreviewRefresh();
         };
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'btn btn-source-toggle';
+        toggleBtn.title = 'Expand or collapse Live motion options for this source frame';
+
+        const panel = buildSourceMotionPanel(pos, toggleBtn);
+        toggleBtn.onclick = () => {
+            animMotionOpen[pos] = !animMotionOpen[pos];
+            panel.classList.toggle('hidden', !animMotionOpen[pos]);
+            toggleBtn.innerText = `${animMotionOpen[pos] ? '▾' : '▸'} Motion: ${summarizeMotion(animMotions[pos])}`;
+        };
+
+        header.appendChild(label);
+        header.appendChild(select);
+        header.appendChild(toggleBtn);
+
+        if (count > 1) {
+            const copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.className = 'btn btn-copy-motion';
+            copyBtn.innerText = 'Copy to all';
+            copyBtn.title = 'Copy this source cell’s live motion settings to all other source frames';
+            copyBtn.onclick = () => {
+                const src = { ...animMotions[pos] };
+                animMotions = animSources.map(() => ({ ...src }));
+                lastEditedSourcePos = pos;
+                renderAnimSources();
+                schedulePreviewRefresh();
+            };
+            header.appendChild(copyBtn);
+        }
 
         const removeBtn = document.createElement('button');
         removeBtn.type = 'button';
@@ -809,16 +1234,22 @@ function renderAnimSources() {
         if (count > 1) {
             removeBtn.onclick = () => {
                 animSources.splice(pos, 1);
+                animMotions.splice(pos, 1);
+                animMotionOpen.splice(pos, 1);
+                if (lastEditedSourcePos >= animSources.length) {
+                    lastEditedSourcePos = Math.max(0, animSources.length - 1);
+                }
                 renderAnimSources();
+                schedulePreviewRefresh();
             };
         } else {
             removeBtn.classList.add('placeholder');
         }
+        header.appendChild(removeBtn);
 
-        row.appendChild(label);
-        row.appendChild(select);
-        row.appendChild(removeBtn);
-        container.appendChild(row);
+        card.appendChild(header);
+        card.appendChild(panel);
+        container.appendChild(card);
     });
 
     document.getElementById('add-source-btn').disabled = count >= MAX_ANIM_SOURCES;
@@ -857,49 +1288,9 @@ function updateAnimTotal() {
     info.innerText = text;
 }
 
-const MOTION_PRESETS = {
-    still:       { flow: 0,   drift: 0, color: 0, morph: 0 },
-    gentle:      { flow: 0.5, drift: 1, color: 0, morph: 0.5 },
-    flowing:     { flow: 1.5, drift: 1, color: 1, morph: 1 },
-    psychedelic: { flow: 2.5, drift: 2, color: 3, morph: 2 },
-};
+// ---- Random drift direction helper ----
 
-function applyMotionPreset(name) {
-    const p = MOTION_PRESETS[name];
-    if (!p) return;
-    document.getElementById('motion-flow').value = p.flow;
-    document.getElementById('motion-drift').value = p.drift;
-    document.getElementById('motion-color').value = p.color;
-    document.getElementById('motion-morph').value = p.morph;
-    updateMotionLabels();
-    schedulePreviewRefresh();
-}
-
-function updateMotionLabels() {
-    ['flow', 'morph'].forEach(k => {
-        document.getElementById(`motion-${k}-val`).innerText =
-            parseFloat(document.getElementById(`motion-${k}`).value).toString();
-    });
-}
-
-function readMotion() {
-    return {
-        flow: parseFloat(document.getElementById('motion-flow').value) || 0,
-        drift: parseInt(document.getElementById('motion-drift').value) || 0,
-        drift_dir: parseInt(document.getElementById('motion-drift-dir').value) || 0,
-        color: parseInt(document.getElementById('motion-color').value) || 0,
-        morph: parseFloat(document.getElementById('motion-morph').value) || 0,
-    };
-}
-
-// ---- Random drift direction per cell ----
-
-function driftRandom() {
-    return document.getElementById('motion-drift-random').checked;
-}
-
-// One random direction (0..7) per queued cell; consecutive cells always
-// differ so every hand-over visibly changes course.
+// One random direction (0..7) per requested cell; consecutive cells differ.
 function randomDriftDirs(n) {
     const dirs = [];
     for (let i = 0; i < n; i++) {
@@ -910,19 +1301,15 @@ function randomDriftDirs(n) {
     return dirs;
 }
 
-function driftDirLabel(d) {
-    return document.querySelector(`#motion-drift-dir option[value="${d}"]`).innerText;
-}
-
-function updateDriftDirState() {
-    document.getElementById('motion-drift-dir').disabled = driftRandom();
-}
-
 function addAnimSource() {
     if (animSources.length >= MAX_ANIM_SOURCES) return;
     const free = [...Array(TOTAL_CELLS).keys()].find(c => !animSources.includes(c));
     if (free === undefined) return;
+    syncAnimMotionArrays();
     animSources.push(free);
+    const prev = animMotions[animMotions.length - 1];
+    animMotions.push(prev ? { ...prev } : defaultSourceMotion());
+    animMotionOpen.push(true);
     renderAnimSources();
 }
 
@@ -966,12 +1353,30 @@ async function renderAnimation() {
     showLoading(true);
     updateRenderProgressUI(0, expectedTotal);
 
+    syncAnimMotionArrays();
+    let prevDir = -1;
+    const motions = animMotions.map(m => {
+        let dirVal = m.drift_dir;
+        if (m.drift > 0 && m.drift_random) {
+            let d;
+            do { d = Math.floor(Math.random() * 8); } while (prevDir >= 0 && d === prevDir);
+            dirVal = d;
+            prevDir = d;
+        } else if (m.drift > 0) {
+            prevDir = dirVal;
+        } else {
+            prevDir = -1;
+        }
+        return toMotionSpec(m, dirVal);
+    });
+
     // Send render request
     const payload = {
         source_cells: animSources.slice(),
         hold_frames: hold,
         transition_frames: trans,
-        motion: readMotion(),
+        motion: motions[0],
+        motions: motions,
         fps: fps,
         width: width,
         height: height,
@@ -979,9 +1384,6 @@ async function renderAnimation() {
         dir: dir,
         mode: mode
     };
-    if (driftRandom() && payload.motion.drift > 0) {
-        payload.drift_dirs = randomDriftDirs(payload.source_cells.length);
-    }
 
     let pollTimer = null;
     try {
@@ -1011,13 +1413,19 @@ async function renderAnimation() {
         if (res.ok && data.status === 'rendered') {
             updateRenderProgressUI(data.total_frames, data.total_frames);
             resultEl.className = 'result-message success';
+            const motionLines = payload.source_cells.map((c, i) => {
+                const raw = animMotions[i];
+                const resolved = motions[i];
+                const summary = summarizeMotion({ ...raw, drift_dir: resolved.drift_dir, drift_random: false });
+                return `Cell ${c}: ${summary}`;
+            }).join(' | ');
             // textContent, not innerHTML: the paths echo the user-typed
             // directory and must not be parsed as markup.
             resultEl.textContent = `
                 ✅ Animation Rendered Successfully!
                 Sequence: ${payload.source_cells.map(c => 'Cell ' + c).join(' → ')}${payload.source_cells.length === 1 ? ' (seamless loop)' : ''}
-                Timeline: ${hold} frames per cell, ${trans} per transition${payload.drift_dirs ? `
-                Drift: ${payload.source_cells.map((c, i) => `Cell ${c} ${driftDirLabel(payload.drift_dirs[i])}`).join(', ')}` : ''}
+                Timeline: ${hold} frames per cell, ${trans} per transition
+                Motions: ${motionLines}
                 Output: ${data.output_dir}
                 Total Frames: ${data.total_frames}
                 Duration: ${(data.total_frames/fps).toFixed(1)}s @ ${fps}fps
@@ -1047,19 +1455,6 @@ document.getElementById('add-source-btn').onclick = addAnimSource;
 ['anim-hold', 'anim-trans', 'anim-fps'].forEach(id => {
     document.getElementById(id).addEventListener('input', updateAnimTotal);
 });
-['motion-flow', 'motion-morph'].forEach(id =>
-    document.getElementById(id).addEventListener('input', updateMotionLabels));
-document.querySelectorAll('.motion-presets [data-preset]').forEach(btn => {
-    btn.onclick = () => applyMotionPreset(btn.dataset.preset);
-});
-document.getElementById('motion-drift-random').onchange = updateDriftDirState;
-// Playing previews follow the motion settings.
-['motion-flow', 'motion-morph'].forEach(id =>
-    document.getElementById(id).addEventListener('input', schedulePreviewRefresh));
-['motion-drift', 'motion-drift-dir', 'motion-color', 'motion-drift-random'].forEach(id =>
-    document.getElementById(id).addEventListener('change', schedulePreviewRefresh));
-updateDriftDirState();
-updateMotionLabels();
 renderAnimSources();
 document.getElementById('anim-aspect').onchange = updateAnimSizeInfo;
 document.getElementById('anim-quality').onchange = updateAnimSizeInfo;
@@ -1071,21 +1466,26 @@ updateAnimSizeInfo();
 
 // Animation Studio inputs saved with a session, by element id. Values are
 // stored as the inputs' strings and only applied when still valid, so
-// sessions survive options being added or removed later.
-const ANIM_FIELD_IDS = ['anim-hold', 'anim-trans', 'motion-flow', 'motion-morph', 'motion-drift',
-    'motion-drift-dir', 'motion-color', 'anim-fps', 'anim-aspect', 'anim-quality',
-    'anim-mode', 'anim-easing', 'anim-dir', 'motion-drift-random'];
+// sessions survive options being added or removed later. Per-source motion
+// configs are saved separately in `source_motions`.
+const ANIM_FIELD_IDS = ['anim-hold', 'anim-trans', 'world-archetype', 'evolve-lock-mode',
+    'anim-fps', 'anim-aspect', 'anim-quality', 'anim-mode', 'anim-easing', 'anim-dir'];
 
 // Session last saved or restored, highlighted in the list.
 let currentSessionId = null;
 
 function readAnimSettings() {
+    syncAnimMotionArrays();
     const fields = {};
     ANIM_FIELD_IDS.forEach(id => {
         const el = document.getElementById(id);
         if (el) fields[id] = el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value;
     });
-    return { source_cells: animSources.slice(), fields };
+    return {
+        source_cells: animSources.slice(),
+        source_motions: animMotions.map(m => ({ ...m })),
+        fields,
+    };
 }
 
 function applyAnimSettings(a) {
@@ -1110,10 +1510,36 @@ function applyAnimSettings(a) {
         if (el.tagName === 'SELECT' && ![...el.options].some(o => o.value === v)) return;
         el.value = v;
     });
-    updateDriftDirState();
+    if (Array.isArray(a.source_motions) && a.source_motions.length) {
+        animMotions = animSources.map((_, i) =>
+            sanitizeSourceMotion(a.source_motions[i] !== undefined
+                ? a.source_motions[i]
+                : a.source_motions[a.source_motions.length - 1]));
+    } else if (fields['motion-flow'] !== undefined || fields['motion-drift'] !== undefined ||
+        fields['motion-morph'] !== undefined || fields['motion-color'] !== undefined ||
+        fields['motion-camera'] !== undefined) {
+        const legacy = sanitizeSourceMotion({
+            flow: fields['motion-flow'],
+            morph: fields['motion-morph'],
+            drift: fields['motion-drift'],
+            drift_dir: fields['motion-drift-dir'],
+            drift_random: fields['motion-drift-random'] === '1',
+            color: fields['motion-color'],
+            camera: fields['motion-camera'],
+            cam_amp: fields['motion-cam-amp'],
+            sun_orbit: fields['motion-sun-orbit'],
+            advect: fields['motion-advect'],
+            waves: fields['motion-waves'],
+        });
+        animMotions = animSources.map(() => ({ ...legacy }));
+    } else {
+        animMotions = animSources.map(() => defaultSourceMotion());
+    }
+    animMotionOpen = animSources.map(() => true);
+    lastEditedSourcePos = 0;
     renderAnimSources();
-    updateMotionLabels();
     updateAnimSizeInfo();
+    schedulePreviewRefresh();
 }
 
 function setSessionsOpen(open) {

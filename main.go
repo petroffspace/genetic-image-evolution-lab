@@ -12,6 +12,7 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math"
 	"math/rand"
 	"net/http"
@@ -398,6 +399,17 @@ type Genome struct {
 	// Blinn-Phong specular highlights from the surface slope. Mode 0 = none.
 	Irid IridSpec `json:"irid"`
 
+	// Experimental v8+ generative, PBR, optical, and refraction genes.
+	Erosion ErosionSpec `json:"erosion"`
+	Vol     VolSpec     `json:"vol"`
+	Turing  TuringSpec  `json:"turing"`
+	Frac    FracSpec    `json:"frac"`
+	Wave    WaveSpec    `json:"wave"`
+	PBR     PBRSpec     `json:"pbr"`
+	Splat   SplatSpec   `json:"splat"`
+	Refract RefractSpec `json:"refract"`
+	Optics  OpticsSpec  `json:"optics"`
+
 	// Seed blending: every frequency bin's random phase is rotated from
 	// Seed's realization toward SeedB's along the shortest arc, weighted
 	// by SeedBlend in [0,1]. This makes "change the seed" a continuous
@@ -428,6 +440,11 @@ type Genome struct {
 	driftU       float64 `json:"-"` // texture offset in tile widths
 	driftV       float64 `json:"-"`
 	palShift     float64 `json:"-"` // anchor palette ping-pong shift
+	camMode      int     `json:"-"` // 0=off, 1=2.5D orbit, 2=dolly sway, 3=infinite Shepard zoom
+	camAmp       float64 `json:"-"` // camera rig amplitude / octave rate
+	motionAdvect float64 `json:"-"` // continuous dual-phase curl advection strength
+	motionWaves  float64 `json:"-"` // dispersion waves & bioluminescent pulse strength
+	sunElevOff   float64 `json:"-"` // animated sun elevation swing (rad)
 	// phaseLock preserves the un-morphed RNG skip geometry (legacy < v7)
 	// so oscillating AxisStretch / SpecRot cannot desynchronize Pass 1 RNG.
 	phaseLock         bool    `json:"-"`
@@ -507,7 +524,12 @@ type Genome struct {
 //	7: de-noising: steeper BandLimit roll-off, smooth chroma exponents,
 //	   LIC stroke width floor and cross-streamline smoothing, wider relief
 //	   gradient span, and softer symmetric terrace transitions.
-const renderVersion = 7
+//	8: photoreal linear-HDR PBR lighting (horizon shadows, crevice AO,
+//	   subsurface scattering, GGX/Fresnel), material splatting, water/crystal
+//	   Snell refraction + caustics + Beer absorption, ACES optics & Bokeh DoF,
+//	   and periodic hydraulic erosion, volumetric raymarching, FFT Turing,
+//	   fracture venation, and dispersion wave tank generators.
+const renderVersion = 8
 
 // RDSpec describes Gray-Scott reaction-diffusion on the synthesis tile:
 //
@@ -1686,19 +1708,31 @@ func randomAnchorColor(rng *rand.Rand) [3]float64 {
 // its own (holds, single-cell loops) and while it morphs. Every motion
 // completes a whole number of cycles per loop, so loops are seamless.
 type MotionSpec struct {
-	Flow     float64 `json:"flow"`      // 0 = off; ~0.5 gentle, 3 wild: texture churns
-	Drift    int     `json:"drift"`     // tile widths traveled per loop, 0 = off
-	DriftDir int     `json:"drift_dir"` // 0..7: E, NE, N, NW, W, SW, S, SE
-	Color    int     `json:"color"`     // palette cycles per loop, 0 = off
-	Morph    float64 `json:"morph"`     // 0 = off; ~0.5 subtle, 3 wild: forms and textures shape-shift
+	Flow     float64 `json:"flow"`               // 0 = off; ~0.5 gentle, 3 wild: texture churns
+	Drift    int     `json:"drift"`              // tile widths traveled per loop, 0 = off
+	DriftDir int     `json:"drift_dir"`          // 0..7: E, NE, N, NW, W, SW, S, SE
+	Color    int     `json:"color"`              // palette cycles per loop, 0 = off
+	Morph    float64 `json:"morph"`              // 0 = off; ~0.5 subtle, 3 wild: forms and textures shape-shift
+	Camera   int     `json:"camera,omitempty"`   // 0=off, 1=2.5D orbit, 2=dolly sway, 3=Shepard zoom
+	CamAmp   float64 `json:"cam_amp,omitempty"`  // camera rig amplitude / octave rate (0..3)
+	SunOrbit int     `json:"sun_orbit,omitempty"`// 0..4 solar relighting orbits per hold
+	Advect   float64 `json:"advect,omitempty"`   // 0..3 continuous dual-phase curl advection
+	Waves    float64 `json:"waves,omitempty"`    // 0..3 physical dispersion waves & contour pulses
 }
 
-func (m MotionSpec) active() bool { return m.Flow > 0 || m.Drift > 0 || m.Color > 0 || m.Morph > 0 }
+func (m MotionSpec) active() bool {
+	return m.Flow > 0 || m.Drift > 0 || m.Color > 0 || m.Morph > 0 ||
+		(m.Camera > 0 && m.CamAmp > 0) || m.SunOrbit > 0 || m.Advect > 0 || m.Waves > 0
+}
 
 // churns reports whether m changes g's tile-space structure from frame to
 // frame (so a per-cell tile cache cannot be shared across frames).
 func (m MotionSpec) churns(g Genome) bool {
-	return g.RD.Mode == 0 && (m.Flow > 0 || (m.Morph > 0 && g.LumaRef == ""))
+	return g.RD.Mode == 0 && (m.Flow > 0 ||
+		(m.Morph > 0 && g.LumaRef == "") ||
+		(m.Advect > 0 && g.LumaRef == "") ||
+		(m.Waves > 0 && g.Wave.Mode > 0) ||
+		(m.SunOrbit > 0 && g.Vol.Mode > 0))
 }
 
 // driftDirs are whole-tile lattice steps (screen y points down), so a
@@ -1757,6 +1791,21 @@ func animateGenome(g Genome, m MotionSpec, tau float64) Genome {
 		}
 		g = morphGenes(g, m.Morph, tau)
 		g.motionMorph, g.motionTau = m.Morph, tau
+	}
+	if m.SunOrbit > 0 {
+		th := 2 * math.Pi * float64(m.SunOrbit) * tau
+		g.ReliefAngle = math.Mod(g.ReliefAngle+th+2*math.Pi, 2*math.Pi)
+		g.sunElevOff = 0.28 * math.Sin(th)
+		g.motionTau = tau
+	}
+	if m.Camera > 0 && m.CamAmp > 0 && g.LumaRef == "" {
+		g.camMode, g.camAmp, g.motionTau = m.Camera, m.CamAmp, tau
+	}
+	if m.Advect > 0 && g.RD.Mode == 0 && g.LumaRef == "" {
+		g.motionAdvect, g.motionTau = m.Advect, tau
+	}
+	if m.Waves > 0 {
+		g.motionWaves, g.motionTau = m.Waves, tau
 	}
 	return g
 }
@@ -1824,7 +1873,7 @@ func morphGenes(g Genome, s, tau float64) Genome {
 	if g.Irid.Mode > 0 {
 		g.Irid.Thickness = clampF(g.Irid.Thickness*(1+0.08*w(18)), 0.5, 5.0)
 	}
-	return g
+	return morphExperimentalGenes(g, w)
 }
 
 // morphPhaseAmp is the phase wander (radians per unit strength) a
@@ -2043,6 +2092,7 @@ func randomGenome(rng *rand.Rand) Genome {
 	if extRng.Float64() < 0.18 {
 		g.Irid = randomIrid(extRng)
 	}
+	rollExperimentalFeatures(&g)
 	return g
 }
 
@@ -2118,9 +2168,18 @@ func breedGenome(parent Genome, donors []Genome, rng *rand.Rand, strength float6
 	child.Cell = pick().Cell   // cellular field: one linked group
 	child.Lic = pick().Lic     // line integral convolution: one linked group
 	child.RD = pick().RD       // reaction-diffusion: one linked group
-	child.Curl = pick().Curl   // curl-flow advection: one linked group
-	child.Iso = pick().Iso     // contour isolines: one linked group
-	child.Irid = pick().Irid   // iridescence & specular: one linked group
+	child.Curl = pick().Curl       // curl-flow advection: one linked group
+	child.Iso = pick().Iso         // contour isolines: one linked group
+	child.Irid = pick().Irid       // iridescence & specular: one linked group
+	child.Erosion = pick().Erosion // hydraulic/thermal erosion: one linked group
+	child.Vol = pick().Vol         // volumetric raymarcher: one linked group
+	child.Turing = pick().Turing   // FFT Turing morphogenesis: one linked group
+	child.Frac = pick().Frac       // fracture / crystal venation: one linked group
+	child.Wave = pick().Wave       // wave tank interference: one linked group
+	child.PBR = pick().PBR         // PBR surface lighting: one linked group
+	child.Splat = pick().Splat     // biome material splatting: one linked group
+	child.Refract = pick().Refract // water/crystal refraction: one linked group
+	child.Optics = pick().Optics   // ACES & DoF optics: one linked group
 	g = pick()                 // radial symmetry
 	child.SymmetryFold, child.SymmetryMirror = g.SymmetryFold, g.SymmetryMirror
 	g = pick() // palette: one coherent set
@@ -2339,6 +2398,7 @@ func breedGenome(parent Genome, donors []Genome, rng *rand.Rand, strength float6
 			child.Irid.Mode = 0
 		}
 	}
+	breedExperimentalGenes(&child, rng, strength, chance, jitter)
 	if chance(0.05) { // rare: swap to one of the other two palette families
 		switch (child.PaletteMode + 1 + rng.Intn(2)) % 3 {
 		case 0:
@@ -3472,14 +3532,32 @@ func spectralField(width, height int, rng *rand.Rand, cfg Genome) specField {
 		if cfg.Layer.Mode > 0 {
 			stage("layers", func() { canonical = composeLayers(canonical, padT, cfg) })
 		}
+		if cfg.RenderVersion >= 8 && cfg.Erosion.Mode > 0 {
+			stage("erosion", func() { applyErosion(canonical, padT, cfg) })
+		}
+		if cfg.RenderVersion >= 8 && cfg.Turing.Mode > 0 {
+			stage("turing", func() { applyTuring(canonical, padT, cfg) })
+		}
 		if cfg.RD.Mode > 0 {
 			stage("rd", func() { applyRD(canonical, padT, cfg) })
+		}
+		if cfg.RenderVersion >= 8 && cfg.Frac.Mode > 0 {
+			stage("fracture", func() { applyFracture(canonical, padT, cfg) })
 		}
 		if cfg.RenderVersion >= 7 && cfg.Curl.Mode > 0 {
 			stage("curl", func() { applyCurlFlow(canonical, padT, cfg) })
 		}
 		if cfg.Lic.Mode > 0 {
 			stage("lic", func() { applyLic(canonical, padT, cfg) })
+		}
+		if cfg.RenderVersion >= 8 && cfg.Wave.Mode > 0 {
+			stage("waves", func() { applyWaveTank(canonical, padT, cfg) })
+		}
+		if cfg.RenderVersion >= 8 && cfg.Vol.Mode > 0 {
+			stage("volumetric", func() { applyVolumetric(canonical, padT, cfg) })
+		}
+		if cfg.motionAdvect > 0 && cfg.RD.Mode == 0 {
+			stage("advect", func() { canonical = applyDualAdvect(canonical, padT, cfg) })
 		}
 		if cfg.canonCapture != nil {
 			m, sd := meanSD(canonical)
@@ -3555,16 +3633,22 @@ func spectralField(width, height int, rng *rand.Rand, cfg Genome) specField {
 		if canonical == nil {
 			canonical = makeCanonical()
 		}
+		resampleFn := func(srcs [][]float64) [][]float64 {
+			if cfg.camMode > 0 && cfg.camAmp > 0 {
+				return resampleCameraTile(srcs, tile, padT, width, height, padW, height, tw, tf,
+					cfg.driftU*float64(tile), cfg.driftV*float64(tile), cfg)
+			}
+			return resampleTileNV(srcs, tile, padT, width, height, padW, height, tw, tf,
+				cfg.driftU*float64(tile), cfg.driftV*float64(tile), cfg.RenderVersion >= 7)
+		}
 		if chromaRaw != nil {
 			stage("resample", func() {
-				both := resampleTileNV([][]float64{canonical, chromaRaw}, tile, padT, width, height, padW, height, tw, tf,
-					cfg.driftU*float64(tile), cfg.driftV*float64(tile), cfg.RenderVersion >= 7)
+				both := resampleFn([][]float64{canonical, chromaRaw})
 				luminance, chromaResampled = both[0], both[1]
 			})
 		} else {
 			stage("resample", func() {
-				luminance = resampleTileNV([][]float64{canonical}, tile, padT, width, height, padW, height, tw, tf,
-					cfg.driftU*float64(tile), cfg.driftV*float64(tile), cfg.RenderVersion >= 7)[0]
+				luminance = resampleFn([][]float64{canonical})[0]
 			})
 		}
 		foldedOnTile = tf != nil
@@ -3838,6 +3922,15 @@ func colorizeFloat(f specField, rng *rand.Rand, cfg Genome) *image.RGBA {
 		}
 	}
 	lut := buildPaletteLUT(cfg)
+	if cfg.needsPhotoreal() {
+		rgba := shadePhotoreal(f, lut, cfg)
+		if rng != nil {
+			for i := 0; i < width*height; i++ {
+				rng.Float64()
+			}
+		}
+		return rgba
+	}
 
 	// Relief: same world-scale normalization as the legacy path, but the
 	// gradient comes from the float field, so there is no quantization
@@ -6467,6 +6560,7 @@ func interpolateGenomes(genomeA, genomeB Genome, progress float64) Genome {
 		out.Layer.MaskSharp = l(la.MaskSharp, lb.MaskSharp)
 		out.Layer.MaskBias = l(la.MaskBias, lb.MaskBias)
 	}
+	interpolateExperimentalGenomes(&out, genomeA, genomeB, progress, l)
 
 	// Angular genes: shortest-arc interpolation, result wrapped to [0, 2*pi).
 	out.ReliefAngle = math.Mod(lerpAngle(genomeA.ReliefAngle, genomeB.ReliefAngle, progress)+2*math.Pi, 2*math.Pi)
@@ -7212,9 +7306,10 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 		// HoldFrames, then morphs to the next over TransitionFrames. With
 		// either set (or Motion active) Frames is ignored and the total is
 		// derived; a single source cell is then allowed (a looping clip).
-		HoldFrames       int        `json:"hold_frames"`
-		TransitionFrames int        `json:"transition_frames"`
-		Motion           MotionSpec `json:"motion"`
+		HoldFrames       int          `json:"hold_frames"`
+		TransitionFrames int          `json:"transition_frames"`
+		Motion           MotionSpec   `json:"motion"`
+		Motions          []MotionSpec `json:"motions"`
 		// DriftDirs (optional, one per source cell) overrides
 		// Motion.DriftDir per cell, e.g. a random direction for each.
 		DriftDirs []int `json:"drift_dirs"`
@@ -7229,7 +7324,13 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 	if len(sources) == 0 {
 		sources = []int{req.SourceACell, req.SourceBCell}
 	}
-	timeline := req.HoldFrames > 0 || req.TransitionFrames > 0 || req.Motion.active()
+	anyMotion := req.Motion.active()
+	for _, m := range req.Motions {
+		if m.active() {
+			anyMotion = true
+		}
+	}
+	timeline := req.HoldFrames > 0 || req.TransitionFrames > 0 || anyMotion
 	minSources := 2
 	if timeline {
 		minSources = 1
@@ -7255,6 +7356,18 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 		if !m.valid() {
 			jsonError(w, motionRangeMsg, http.StatusBadRequest)
 			return
+		}
+		if req.Motions != nil {
+			if len(req.Motions) != len(sources) {
+				jsonError(w, "motions needs one entry per source cell", http.StatusBadRequest)
+				return
+			}
+			for _, ms := range req.Motions {
+				if !ms.valid() {
+					jsonError(w, motionRangeMsg, http.StatusBadRequest)
+					return
+				}
+			}
 		}
 		if req.DriftDirs != nil {
 			if len(req.DriftDirs) != len(sources) {
@@ -7316,8 +7429,10 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 	if mode == "" {
 		mode = "crossfade"
 	}
-	if mode != "crossfade" && mode != "params" && mode != "morph" {
-		jsonError(w, "Invalid mode (use crossfade, params or morph)", http.StatusBadRequest)
+	switch mode {
+	case "crossfade", "params", "morph", "flood", "vortex", "fracture", "focus":
+	default:
+		jsonError(w, "Invalid mode (use crossfade, params, morph, flood, vortex, fracture or focus)", http.StatusBadRequest)
 		return
 	}
 
@@ -7424,6 +7539,19 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 		return seg, pos - float64(seg)
 	}
 
+	// motionOf returns cell i's live motion specification, preferring the
+	// per-source Motions entry when present and honoring DriftDirs overrides.
+	motionOf := func(i int) MotionSpec {
+		m := req.Motion
+		if len(req.Motions) > 0 {
+			m = req.Motions[i]
+		}
+		if req.DriftDirs != nil {
+			m.DriftDir = req.DriftDirs[i]
+		}
+		return m
+	}
+
 	if timeline {
 		// TIMELINE: [cell 0 live: hold][0 -> 1: transition][cell 1 live:
 		// hold] ... Live motion runs on one global clock, tau = frame /
@@ -7460,17 +7588,6 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 			g.motionPeriod = period
 			return g
 		}
-		// motionOf is cell i's live motion: its own drift direction when
-		// per-cell directions were given. A cell keeps its direction for
-		// all its frames (holds and both transitions it takes part in), so
-		// its drift stays continuous.
-		motionOf := func(i int) MotionSpec {
-			m := req.Motion
-			if req.DriftDirs != nil {
-				m.DriftDir = req.DriftDirs[i]
-			}
-			return m
-		}
 		workers := animWorkers(genomes, req.Width, req.Height)
 
 		// Per-cell tile cache: without live flow or shape-shift (or for
@@ -7478,7 +7595,7 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 		// every frame.
 		caches := make([]*tileCacheEntry, n)
 		for i := range genomes {
-			if !animSerialForTest && !req.Motion.churns(genomes[i]) {
+			if !animSerialForTest && !motionOf(i).churns(genomes[i]) {
 				caches[i] = &tileCacheEntry{}
 			}
 		}
@@ -7510,10 +7627,24 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 			return g
 		}
 		renderLive := func(i, f int) *image.RGBA {
-			if !req.Motion.active() || (hold > 0 && f == startOf(i)) {
+			if !motionOf(i).active() || (hold > 0 && f == startOf(i)) {
 				return first[i] // still cell, or the captured first frame
 			}
 			return renderEndpoint(live(i, f))
+		}
+		firstH := make([][]float32, n)
+		var firstHOnce []sync.Once
+		if mode == "flood" {
+			firstHOnce = make([]sync.Once, n)
+		}
+		liveWithH := func(i, f int) (*image.RGBA, []float32) {
+			if !motionOf(i).active() || (hold > 0 && f == startOf(i)) {
+				firstHOnce[i].Do(func() {
+					_, firstH[i] = renderEndpointWithHeight(live(i, startOf(i)), req.Width, req.Height)
+				})
+				return first[i], firstH[i]
+			}
+			return renderEndpointWithHeight(live(i, f), req.Width, req.Height)
 		}
 
 		// Build the job list: one closure per frame, in timeline order.
@@ -7580,9 +7711,43 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 					e, fr := clampF(easeFunc(progress(k)), 0, 1), f
 					add(func() *image.RGBA { return blendImages(renderLive(a, fr), renderLive(b, fr), e) })
 				}
+			case "flood":
+				for k := 0; k < trans; k++ {
+					e, fr := clampF(easeFunc(progress(k)), 0, 1), f
+					add(func() *image.RGBA {
+						imgA, hA := liveWithH(a, fr)
+						imgB, hB := liveWithH(b, fr)
+						return renderFloodTransition(imgA, imgB, hA, hB, e, genomes[a].Seed)
+					})
+				}
+			case "vortex":
+				for k := 0; k < trans; k++ {
+					e, fr := clampF(easeFunc(progress(k)), 0, 1), f
+					add(func() *image.RGBA { return renderVortexTransition(renderLive(a, fr), renderLive(b, fr), e, genomes[a].Seed) })
+				}
+			case "fracture":
+				for k := 0; k < trans; k++ {
+					e, fr := clampF(easeFunc(progress(k)), 0, 1), f
+					add(func() *image.RGBA {
+						return renderFractureTransition(renderLive(a, fr), renderLive(b, fr), e, genomes[a].Seed)
+					})
+				}
+			case "focus":
+				for k := 0; k < trans; k++ {
+					e, fr := clampF(easeFunc(progress(k)), 0, 1), f
+					add(func() *image.RGBA { return renderFocusTransition(renderLive(a, fr), renderLive(b, fr), e) })
+				}
 			default: // params
 				classic, structDiffers, fadeOnly := pairBridge(genomes[a], genomes[b])
-				needBridge := structDiffers || (genomes[a].Seed != genomes[b].Seed && (req.Motion.Morph > 0 || req.Motion.Flow > 0))
+				ma, mb := motionOf(a), motionOf(b)
+				motionDiffers := ma.Flow != mb.Flow ||
+					ma.Morph != mb.Morph ||
+					ma.Advect != mb.Advect ||
+					ma.Waves != mb.Waves ||
+					ma.Camera != mb.Camera ||
+					(ma.Camera == 3 && maxInt(1, int(math.Round(ma.CamAmp))) != maxInt(1, int(math.Round(mb.CamAmp)))) ||
+					(genomes[a].Seed != genomes[b].Seed && (ma.Morph > 0 || mb.Morph > 0 || ma.Flow > 0 || mb.Flow > 0 || ma.Advect > 0 || mb.Advect > 0))
+				needBridge := structDiffers || motionDiffers
 				tA, tB := f-1, f+trans
 				if hold == 0 {
 					tA = f
@@ -7620,6 +7785,14 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 						interp.canonMean = ga.canonMean + (gb.canonMean-ga.canonMean)*e
 						interp.canonSD = ga.canonSD + (gb.canonSD-ga.canonSD)*e
 						lerpFrozenChroma(&interp, ga, gb, e)
+						interp.sunElevOff = ga.sunElevOff + (gb.sunElevOff-ga.sunElevOff)*e
+						if ga.PaletteMode == 1 && gb.PaletteMode == 1 && ga.palShift != gb.palShift {
+							dp := math.Mod(gb.palShift-ga.palShift+3.0, 2.0) - 1.0
+							interp.palShift = math.Mod(ga.palShift+dp*e+2.0, 2.0)
+						}
+						if ga.camMode == gb.camMode && (ga.camMode == 1 || ga.camMode == 2) {
+							interp.camAmp = ga.camAmp + (gb.camAmp-ga.camAmp)*e
+						}
 						if interp.LumaRef == "" {
 							s2 := s * s
 							s3 := s2 * s
@@ -7721,11 +7894,9 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	} else if mode == "crossfade" {
-		// CROSSFADE MODE: render each keyframe ONCE, blend per frame. Only
-		// the current segment's two endpoints are held in memory (the end
-		// of one segment is reused as the start of the next), so a long
-		// chain at 8K costs no more memory than a single pair.
+	} else if mode != "morph" && mode != "params" {
+		// IMAGE-SPACE PHYSICAL & CROSSFADE TRANSITIONS: render each keyframe
+		// ONCE (with heightfields cached for "flood"), reusing B as the next A.
 		clean := func(g Genome) Genome {
 			g.MutationRate = 0
 			g.MutationPower = 0
@@ -7734,21 +7905,40 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 
 		curSeg := -1
 		var imgA, imgB *image.RGBA
+		var hA, hB []float32
 		for frame := 0; frame < req.Frames; frame++ {
 			seg, t := segmentAt(frame)
 			if seg != curSeg {
 				if imgB != nil && seg == curSeg+1 {
-					imgA = imgB
+					imgA, hA = imgB, hB
+				} else if mode == "flood" {
+					imgA, hA = renderEndpointWithHeight(clean(genomes[seg]), req.Width, req.Height)
 				} else {
 					imgA = renderEndpoint(clean(genomes[seg]))
 				}
-				imgB = renderEndpoint(clean(genomes[seg+1]))
+				if mode == "flood" {
+					imgB, hB = renderEndpointWithHeight(clean(genomes[seg+1]), req.Width, req.Height)
+				} else {
+					imgB = renderEndpoint(clean(genomes[seg+1]))
+				}
 				curSeg = seg
 			}
 			// Bug 2 fix: clamp the eased progress before blending.
 			alpha := clampF(easeFunc(t), 0.0, 1.0)
-
-			if !writeFrame(blendImages(imgA, imgB, alpha), frame) {
+			var img *image.RGBA
+			switch mode {
+			case "flood":
+				img = renderFloodTransition(imgA, imgB, hA, hB, alpha, genomes[seg].Seed)
+			case "vortex":
+				img = renderVortexTransition(imgA, imgB, alpha, genomes[seg].Seed)
+			case "fracture":
+				img = renderFractureTransition(imgA, imgB, alpha, genomes[seg].Seed)
+			case "focus":
+				img = renderFocusTransition(imgA, imgB, alpha)
+			default:
+				img = blendImages(imgA, imgB, alpha)
+			}
+			if !writeFrame(img, frame) {
 				return
 			}
 		}
@@ -7885,7 +8075,11 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 
 	sequence := make([]map[string]interface{}, len(sources))
 	for i, c := range sources {
-		sequence[i] = map[string]interface{}{"cell": c, "genome": genomes[i]}
+		entry := map[string]interface{}{"cell": c, "genome": genomes[i]}
+		if timeline {
+			entry["motion"] = motionOf(i)
+		}
+		sequence[i] = entry
 	}
 	animJSON := map[string]interface{}{
 		"timestamp":    time.Now().Format("2006-01-02 15:04:05"),
@@ -7901,9 +8095,14 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 		"frame_files":  processedFiles,
 	}
 	if timeline {
+		motionsOut := make([]MotionSpec, len(sources))
+		for i := range sources {
+			motionsOut[i] = motionOf(i)
+		}
 		animJSON["hold_frames"] = req.HoldFrames
 		animJSON["transition_frames"] = req.TransitionFrames
-		animJSON["motion"] = req.Motion
+		animJSON["motion"] = motionsOut[0]
+		animJSON["motions"] = motionsOut
 		if req.DriftDirs != nil {
 			animJSON["drift_dirs"] = req.DriftDirs
 		}
@@ -8045,6 +8244,7 @@ func pairBridge(a, b Genome) (classicPair, structDiffers, fadeOnly bool) {
 		a.Curl.Mode != b.Curl.Mode || (a.Curl.Mode > 0 && a.Curl.Steps != b.Curl.Steps) ||
 		a.Iso.Mode != b.Iso.Mode ||
 		a.Irid.Mode != b.Irid.Mode ||
+		!modesEqualExp(a, b) ||
 		(a.Cell.Mode > 0 && a.Cell.cellCount() != b.Cell.cellCount()) ||
 		a.AnchorCount != b.AnchorCount
 	// Match-mode pairs are not phase-morphed, so any difference in their
@@ -8061,7 +8261,8 @@ func pairBridge(a, b Genome) (classicPair, structDiffers, fadeOnly bool) {
 			return (g.SpikeCount > 0 && g.SpikeAmp > 0.001) || g.DomainWarp > 0.001 ||
 				g.Layer.Mode == 1 || // the layer mask is derived from Seed
 				g.Lic.Mode == 2 || // so is the swirl flow
-				g.Curl.Mode == 1 // so is the curl stream function
+				g.Curl.Mode == 1 || // so is the curl stream function
+				hasExpSeedExtras(g)
 		}
 		if usesSeedExtras(a) || usesSeedExtras(b) {
 			structDiffers = true
@@ -8184,13 +8385,18 @@ func handleEvolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ClickedIndex int `json:"clicked_index"`
+		ClickedIndex int    `json:"clicked_index"`
+		LockMode     string `json:"lock_mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonError(w, "Invalid request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if !validCell(w, req.ClickedIndex) {
+		return
+	}
+	if !validLockMode(req.LockMode) {
+		jsonError(w, "Invalid lock_mode", http.StatusBadRequest)
 		return
 	}
 
@@ -8226,6 +8432,7 @@ func handleEvolve(w http.ResponseWriter, r *http.Request) {
 			mutRng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(idx)*1000000))
 			childGenome := breedGenome(parentGenome, donors, mutRng, strength)
 			applyFeatures(&childGenome)
+			applyEvolutionLock(&childGenome, parentGenome, req.LockMode)
 			img := renderGridPreview(childGenome)
 			childGenomes[slot] = childGenome
 			childImages[slot] = imgToBase64(img)
@@ -8253,6 +8460,19 @@ func handleGenerateAll(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	var req struct {
+		Archetype string `json:"archetype"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+			jsonError(w, "Invalid request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	if !validArchetype(req.Archetype) {
+		jsonError(w, "Invalid archetype", http.StatusBadRequest)
+		return
+	}
 	state.mu.RLock()
 	var free []int
 	var locked []Genome
@@ -8266,7 +8486,7 @@ func handleGenerateAll(w http.ResponseWriter, r *http.Request) {
 	state.mu.RUnlock()
 
 	if len(free) > 0 {
-		seeded := seedPopulation(len(free), locked, rand.New(rand.NewSource(time.Now().UnixNano())))
+		seeded := seedPopulationWithArchetype(len(free), locked, rand.New(rand.NewSource(time.Now().UnixNano())), req.Archetype)
 		images := make([]string, len(seeded))
 		parallelMap(len(seeded), func(k int) {
 			images[k] = imgToBase64(seeded[k].image)
@@ -8947,7 +9167,7 @@ func diversityFeatures(st imageStats, g Genome) []float64 {
 		}
 		f = append(f, v)
 	}
-	return f
+	return appendExpDiversity(f, g)
 }
 
 func featureDist(a, b []float64) float64 {
@@ -9045,9 +9265,14 @@ type seededCell struct {
 // (a scout is a different phase draw, so a rare preview can still come
 // out flat); failures are swapped for the next-best candidate.
 func seedPopulation(n int, fixed []Genome, rng *rand.Rand) []seededCell {
+	return seedPopulationWithArchetype(n, fixed, rng, "")
+}
+
+func seedPopulationWithArchetype(n int, fixed []Genome, rng *rand.Rand, archetype string) []seededCell {
 	cands := make([]scoutCandidate, n*scoutsPerCell)
 	for i := range cands {
 		g := randomGenome(rng)
+		applyArchetype(&g, rng, archetype)
 		applyFeatures(&g)
 		cands[i].genome = g
 	}
@@ -9132,6 +9357,15 @@ type FeatureToggles struct {
 	CurlFlow    bool `json:"curl_flow"`      // curl-noise streamline advection
 	Isolines    bool `json:"isolines"`       // constant-width contour isolines
 	Iridescence bool `json:"iridescence"`    // thin-film iridescence & specular sheen
+	Erosion     bool `json:"erosion"`        // hydraulic & thermal erosion (R1)
+	Volumetric  bool `json:"volumetric"`     // volumetric cloud/nebula raymarcher (R2)
+	Turing      bool `json:"turing"`         // FFT multi-scale Turing cascades (R3)
+	Fracture    bool `json:"fracture"`       // Voronoi fracture & dendrites (R4)
+	WaveTank    bool `json:"wavetank"`       // physical dispersion wave tank (R5)
+	PBR         bool `json:"pbr"`            // 2.5D PBR lighting, shadows, AO, SSS (P1)
+	Splat       bool `json:"splat"`          // slope/concavity/altitude splatting (P2)
+	Refract     bool `json:"refract"`        // water/crystal caustics & refraction (P3)
+	Optics      bool `json:"optics"`         // ACES tone mapping, DoF bokeh & dispersion (P4)
 }
 
 var (
@@ -9153,6 +9387,15 @@ var (
 		CurlFlow:    true,
 		Isolines:    true,
 		Iridescence: true,
+		Erosion:     true,
+		Volumetric:  true,
+		Turing:      true,
+		Fracture:    true,
+		WaveTank:    true,
+		PBR:         true,
+		Splat:       true,
+		Refract:     true,
+		Optics:      true,
 	}
 )
 
@@ -9220,6 +9463,33 @@ func applyFeatures(g *Genome) {
 	}
 	if !f.Iridescence {
 		g.Irid.Mode = 0
+	}
+	if !f.Erosion {
+		g.Erosion.Mode = 0
+	}
+	if !f.Volumetric {
+		g.Vol.Mode = 0
+	}
+	if !f.Turing {
+		g.Turing.Mode = 0
+	}
+	if !f.Fracture {
+		g.Frac.Mode = 0
+	}
+	if !f.WaveTank {
+		g.Wave.Mode = 0
+	}
+	if !f.PBR {
+		g.PBR.Mode = 0
+	}
+	if !f.Splat {
+		g.Splat.Mode = 0
+	}
+	if !f.Refract {
+		g.Refract.Mode = 0
+	}
+	if !f.Optics {
+		g.Optics.Mode = 0
 	}
 }
 

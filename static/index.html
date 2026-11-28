@@ -21,7 +21,23 @@
 
     <div class="header">
         <h1>Genetic Image Evolution Lab</h1>
-        <button id="generate-btn" class="btn-primary">Generate All</button>
+        <div class="header-controls">
+            <select id="world-archetype" class="header-select" title="Bias Generate All toward a photoreal world archetype">
+                <option value="mixed" selected>🌌 Mixed Worlds</option>
+                <option value="terrain">🏔️ Terrain & Minerals</option>
+                <option value="submerged">🌊 Submerged & Caustics</option>
+                <option value="clouds">☁️ Clouds & Nebulae</option>
+                <option value="bio">🧬 Bio & Microscopic</option>
+                <option value="metal">🪙 Liquid Metal & Crystal</option>
+            </select>
+            <select id="evolve-lock-mode" class="header-select" title="Restrict which genes evolve when clicking a cell">
+                <option value="none" selected>🧬 Evolve All</option>
+                <option value="lock_geometry">📐 Lock Geometry</option>
+                <option value="lock_style">🎨 Lock Material & Light</option>
+                <option value="lock_palette">🌈 Lock Palette</option>
+            </select>
+            <button id="generate-btn" class="btn-primary">Generate All</button>
+        </div>
     </div>
     <div class="footer-info">
         Click image: evolve (children run gentle → wild, top to bottom) · 🔒/🔓: Lock · 📤: Upload & reverse engineer · 📂: Load params · 🧬: Save params · 🖼️: Save image · ↩️: Undo · ▶: Preview live motion
@@ -44,6 +60,15 @@
             <label title="Advect the structure field along divergence-free fluid streamlines (plumes, eddies, vortex rollup)"><input type="checkbox" id="feat-curl_flow" checked> Curl-flow advection</label>
             <label title="Constant-width, gradient-normalized contour ribbons and mineral agate banding"><input type="checkbox" id="feat-isolines" checked> Contour isolines (agate)</label>
             <label title="Surface-normal thin-film interference chroma shifts and soft specular sheen"><input type="checkbox" id="feat-iridescence" checked> Iridescent sheen</label>
+            <label title="Periodic hydraulic stream-power river erosion and thermal talus slumping"><input type="checkbox" id="feat-erosion" checked> Hydraulic erosion</label>
+            <label title="Multi-slab volumetric cloud and nebula raymarching with silver linings"><input type="checkbox" id="feat-volumetric" checked> Volumetric clouds</label>
+            <label title="Multi-scale FFT Turing activator-inhibitor morphogenesis cascades"><input type="checkbox" id="feat-turing" checked> FFT Turing cascade</label>
+            <label title="Voronoi fracture plates with curled bevel lips and dendritic crystal veins"><input type="checkbox" id="feat-fracture" checked> Fracture & veins</label>
+            <label title="Coherent multi-emitter wave tank and gravity-capillary swell"><input type="checkbox" id="feat-wavetank" checked> Wave tank</label>
+            <label title="2.5D PBR surface normals, horizon cast shadows, crevice AO, GGX & subsurface scatter"><input type="checkbox" id="feat-pbr" checked> PBR lighting & shadows</label>
+            <label title="Decouple albedo & roughness by slope, crevice concavity, and altitude"><input type="checkbox" id="feat-splat" checked> Biome / patina splatting</label>
+            <label title="Submerged water & crystal Snell refraction, Beer-Lambert depth tint & caustics"><input type="checkbox" id="feat-refract" checked> Water & caustics</label>
+            <label title="ACES filmic tone mapping, height-driven macro Bokeh DoF & prism dispersion"><input type="checkbox" id="feat-optics" checked> ACES & Bokeh optics</label>
         </div>
 
         <div id="grid" class="grid"></div>
@@ -68,58 +93,6 @@
             <label for="anim-trans" title="Frames spent morphing from one cell to the next (the easing applies here). 0 = hard cut.">Frames per transition:</label>
             <input type="number" id="anim-trans" value="72" min="0" max="5000">
             <span id="anim-total-info" class="feature-note"></span>
-        </div>
-        <div class="motion-panel">
-            <div class="form-row">
-                <label title="How each cell image moves on its own. Every motion completes whole cycles per cell hold, so a single-cell clip loops seamlessly.">Live motion:</label>
-                <div class="motion-presets">
-                    <button type="button" class="btn" data-preset="still">Still</button>
-                    <button type="button" class="btn" data-preset="gentle">Gentle</button>
-                    <button type="button" class="btn" data-preset="flowing">Flowing</button>
-                    <button type="button" class="btn" data-preset="psychedelic">Psychedelic</button>
-                </div>
-            </div>
-            <div class="form-row">
-                <label for="motion-flow" title="The texture churns in place: fine detail boils faster than large shapes. Reaction-diffusion cells skip flow (it would flicker).">Flow:</label>
-                <input type="range" id="motion-flow" min="0" max="3" step="0.25" value="0.5">
-                <span id="motion-flow-val" class="motion-val">0.5</span>
-            </div>
-            <div class="form-row">
-                <label for="motion-morph" title="Forms and textures slowly transform and return: the shape genes (spectral slopes, stretch, rotation, warp...) breathe on their own cycles while the shapes wander. Reaction-diffusion and photo-matched cells skip it.">Shape-shift:</label>
-                <input type="range" id="motion-morph" min="0" max="3" step="0.25" value="0.5">
-                <span id="motion-morph-val" class="motion-val">0.5</span>
-            </div>
-            <div class="form-row">
-                <label for="motion-drift" title="The image glides through its endlessly repeating texture (symmetric images become a moving kaleidoscope). Speed = texture widths traveled per hold.">Drift:</label>
-                <select id="motion-drift">
-                    <option value="0">Off</option>
-                    <option value="1" selected>Slow (1 width per hold)</option>
-                    <option value="2">Medium (2 widths)</option>
-                    <option value="3">Fast (3 widths)</option>
-                </select>
-                <select id="motion-drift-dir" title="Drift direction">
-                    <option value="0" selected>→ East</option>
-                    <option value="1">↗ North-east</option>
-                    <option value="2">↑ North</option>
-                    <option value="3">↖ North-west</option>
-                    <option value="4">← West</option>
-                    <option value="5">↙ South-west</option>
-                    <option value="6">↓ South</option>
-                    <option value="7">↘ South-east</option>
-                </select>
-                <label class="inline-check" title="Every cell in the animation queue drifts in its own random direction (consecutive cells always differ). Picked anew for each render and each preview.">
-                    <input type="checkbox" id="motion-drift-random"> 🎲 Random
-                </label>
-            </div>
-            <div class="form-row">
-                <label for="motion-color" title="The palette rotates through its colors (anchor ramps swing back and forth).">Color cycle:</label>
-                <select id="motion-color">
-                    <option value="0" selected>Off</option>
-                    <option value="1">1 cycle per hold</option>
-                    <option value="2">2 cycles per hold</option>
-                    <option value="3">3 cycles per hold</option>
-                </select>
-            </div>
         </div>
         <div class="form-row">
             <label for="anim-fps" title="Not used for rendering: every frame is identical at any FPS. Only fills in the duration and the FFmpeg command shown after rendering, and the fps in the metadata JSON.">Playback FPS:</label>
@@ -153,6 +126,10 @@
                 <option value="morph" selected>Shape Morph (shapes flow into each other)</option>
                 <option value="crossfade">Crossfade (smooth image blend)</option>
                 <option value="params">Parameter Morph (subtle texture shift)</option>
+                <option value="flood">Rising Tide / Flood (low valleys submerge first)</option>
+                <option value="vortex">Fluid Vortex Melt (curl-eddy swirl)</option>
+                <option value="fracture">Crystal Fracture (Voronoi facet shatter)</option>
+                <option value="focus">Rack Focus (lens bokeh dissolve)</option>
             </select>
         </div>
         <div class="form-row">

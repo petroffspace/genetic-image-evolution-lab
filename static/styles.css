@@ -24,6 +24,23 @@ body {
     color: #8b5cf6;
 }
 
+.header-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.header-select {
+    padding: 7px 10px;
+    border: 1px solid #3a3a66;
+    border-radius: 6px;
+    background: #16213e;
+    color: #eee;
+    font-size: 0.9rem;
+    cursor: pointer;
+}
+
 .footer-info {
     font-size: 0.85rem;
     color: #888;
@@ -427,7 +444,50 @@ body {
     font-size: 0.95rem;
 }
 
-/* Animation Studio source-cell sequence (2..8 unique cells). */
+/* Animation Studio source-cell sequence (1..9 unique cells) & per-source motion cards. */
+.source-card {
+    margin-bottom: 10px;
+    padding: 8px 10px;
+    background: rgba(26, 34, 64, 0.45);
+    border: 1px solid #2a3b66;
+    border-radius: 6px;
+}
+
+.source-header-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 0;
+    flex-wrap: wrap;
+}
+
+.source-header-row select {
+    flex: 0 0 110px;
+}
+
+.source-card .motion-panel {
+    margin-top: 8px;
+    margin-bottom: 2px;
+}
+
+.motion-panel.hidden {
+    display: none;
+}
+
+.btn-source-toggle,
+.btn-copy-motion {
+    flex: 0 1 auto;
+    padding: 6px 10px;
+    font-size: 0.85rem;
+}
+
+.btn-source-toggle {
+    flex: 1 1 200px;
+    text-align: left;
+    color: #d6ccff;
+    border-color: #3a3a66;
+}
+
 .btn-add-source,
 .btn-remove-source {
     flex: 0 0 auto;
@@ -470,6 +530,11 @@ body {
 .motion-presets .btn {
     flex: 0 1 auto;
     padding: 5px 10px;
+}
+.motion-presets .btn.active {
+    background: #4c3a8a;
+    border-color: #8b5cf6;
+    color: #fff;
 }
 .motion-panel input[type="range"] {
     flex: 1;

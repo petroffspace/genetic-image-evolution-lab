@@ -24,10 +24,13 @@ const (
 // valid reports whether every motion setting is within its range.
 func (m MotionSpec) valid() bool {
 	return m.Flow >= 0 && m.Flow <= 5 && m.Drift >= 0 && m.Drift <= 8 &&
-		m.Color >= 0 && m.Color <= 8 && m.Morph >= 0 && m.Morph <= 3
+		m.Color >= 0 && m.Color <= 8 && m.Morph >= 0 && m.Morph <= 3 &&
+		m.Camera >= 0 && m.Camera <= 3 && m.CamAmp >= 0 && m.CamAmp <= 3 &&
+		m.SunOrbit >= 0 && m.SunOrbit <= 4 && m.Advect >= 0 && m.Advect <= 3 &&
+		m.Waves >= 0 && m.Waves <= 3
 }
 
-const motionRangeMsg = "Motion out of range (flow 0-5, drift 0-8, color 0-8, shape-shift 0-3)"
+const motionRangeMsg = "Motion out of range (flow 0-5, drift 0-8, color 0-8, shape-shift 0-3, camera 0-3, sun 0-4, advect/waves 0-3)"
 
 // renderMotionLoop renders frames evenly spaced frames of one loop of g
 // under m, exactly as an animation hold renders them (mutation grain off,
