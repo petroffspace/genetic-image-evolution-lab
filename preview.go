@@ -15,9 +15,9 @@ import (
 )
 
 // Preview loops are short: previewFrames frames for one whole motion loop
-// (the client plays them at a low frame rate).
+// (the client plays them smoothly at PREVIEW_FPS).
 const (
-	previewFrames    = 24
+	previewFrames    = 32
 	maxPreviewFrames = 96
 )
 
@@ -35,21 +35,27 @@ const motionRangeMsg = "Motion out of range (flow 0-5, drift 0-8, color 0-8, sha
 // motion leaves the structure unchanged), at width x height.
 func renderMotionLoop(g Genome, m MotionSpec, frames, width, height int) []*image.RGBA {
 	g.MutationRate, g.MutationPower = 0, 0
+	g.motionPeriod = frames
 	var cache *tileCacheEntry
 	if !m.churns(g) {
 		cache = &tileCacheEntry{}
 	}
-	var rng [2]float64
+	var rng, canon, chRng, chStat [2]float64
 	var quant []float64
 	out := make([]*image.RGBA, frames)
 
 	first := animateGenome(g, m, 0)
 	first.normCapture, first.normCaptureQuant, first.tileCache = &rng, &quant, cache
+	first.canonCapture = &canon
+	first.chromaCapture, first.chromaStatsCapture = &chRng, &chStat
 	out[0] = renderExactFramed(first, width, height)
 
 	parallelLimit(frames-1, runtime.NumCPU(), func(i int) {
 		f := animateGenome(g, m, float64(i+1)/float64(frames))
 		f.normFix, f.normLo, f.normHi, f.normQuant = true, rng[0], rng[1], quant
+		f.canonFix, f.canonMean, f.canonSD = true, canon[0], canon[1]
+		f.chromaFix, f.chromaLo, f.chromaHi = true, chRng[0], chRng[1]
+		f.chromaMean, f.chromaSD = chStat[0], chStat[1]
 		f.tileCache = cache
 		out[i+1] = renderExactFramed(f, width, height)
 	})

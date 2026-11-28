@@ -169,7 +169,7 @@ function renderGrid(cells) {
 // by the server at grid size and played at a low frame rate. Playing
 // previews re-render when the motion settings change.
 
-const PREVIEW_FPS = 8;
+const PREVIEW_FPS = 16;
 const MAX_PREVIEW_CACHE = 18;
 const PREVIEW_REFRESH_DELAY = 350; // ms of quiet before re-rendering
 const previewCache = new Map();   // JSON [genome, motion] -> frame data URLs

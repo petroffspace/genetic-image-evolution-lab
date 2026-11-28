@@ -422,11 +422,32 @@ type Genome struct {
 	// motionMorph: shape-shift strength; spectral phases wander along a
 	// closed loop (see morphPhase) and the structure tile is standardized
 	// so the frozen normalization range stays valid as genes oscillate.
-	motionMorph float64 `json:"-"`
-	motionTau   float64 `json:"-"` // loop position in [0, 1)
-	driftU      float64 `json:"-"` // texture offset in tile widths
-	driftV      float64 `json:"-"`
-	palShift    float64 `json:"-"` // anchor palette ping-pong shift
+	motionMorph  float64 `json:"-"`
+	motionTau    float64 `json:"-"` // loop position in [0, 1)
+	motionPeriod int     `json:"-"` // loop frame count for temporal Nyquist cap
+	driftU       float64 `json:"-"` // texture offset in tile widths
+	driftV       float64 `json:"-"`
+	palShift     float64 `json:"-"` // anchor palette ping-pong shift
+	// phaseLock preserves the un-morphed RNG skip geometry (legacy < v7)
+	// so oscillating AxisStretch / SpecRot cannot desynchronize Pass 1 RNG.
+	phaseLock         bool    `json:"-"`
+	phaseRot          float64 `json:"-"`
+	phaseStretch      float64 `json:"-"`
+	layerPhaseLock    bool    `json:"-"`
+	layerPhaseRot     float64 `json:"-"`
+	layerPhaseStretch float64 `json:"-"`
+	// Frozen canonical tile & chroma modulation stats across animation frames.
+	canonFix           bool        `json:"-"`
+	canonMean          float64     `json:"-"`
+	canonSD            float64     `json:"-"`
+	canonCapture       *[2]float64 `json:"-"`
+	chromaFix          bool        `json:"-"`
+	chromaLo           float64     `json:"-"`
+	chromaHi           float64     `json:"-"`
+	chromaMean         float64     `json:"-"`
+	chromaSD           float64     `json:"-"`
+	chromaCapture      *[2]float64 `json:"-"`
+	chromaStatsCapture *[2]float64 `json:"-"`
 	// Frozen normalization (animation only): min-max / percentile modes
 	// use [normLo, normHi] instead of the frame's own range, so moving
 	// content does not pump the brightness. normCapture, if set, receives
@@ -685,7 +706,15 @@ func licTile(base []float64, n int, cfg Genome) []float64 {
 	l := cfg.Lic
 	m := maxInt(n/2, 32)       // LIC grid side
 	unit := float64(m) / 512.0 // LIC pixels per 1/512 tile
-	steps := maxInt(1, int(math.Round(clampF(l.Length, 1, 60)*unit)))
+	v7 := cfg.RenderVersion >= 7
+	fSteps := clampF(l.Length, 1, 60) * unit
+	if fSteps < 1.0 {
+		fSteps = 1.0
+	}
+	steps := maxInt(1, int(math.Round(fSteps)))
+	if v7 {
+		steps = maxInt(1, int(math.Ceil(fSteps)))
+	}
 
 	bil := func(f []float64, x, y float64) float64 { return samplePeriodic(f, m, x, y) }
 
@@ -693,7 +722,7 @@ func licTile(base []float64, n int, cfg Genome) []float64 {
 	// the stroke width, defined in tile units), blended between seeds (and
 	// toward an animation partner); LIC output is restandardized afterward.
 	minWidth := 0
-	if cfg.RenderVersion >= 7 {
+	if v7 {
 		minWidth = 1
 	}
 	nN := 512 >> clampi(l.Width, minWidth, 3)
@@ -720,6 +749,9 @@ func licTile(base []float64, n int, cfg Genome) []float64 {
 			noise[i] += (to[i] - noise[i]) * b
 		}
 	}
+	if v7 {
+		noise = boxBlurPeriodic(noise, nN, 1)
+	}
 
 	vx, vy := licFlow(base, n, m, cfg)
 
@@ -727,7 +759,12 @@ func licTile(base []float64, n int, cfg Genome) []float64 {
 	// stepping one LIC pixel at a time in both directions.
 	w := make([]float64, steps+1)
 	for k := range w {
-		w[k] = 0.5 + 0.5*math.Cos(math.Pi*float64(k)/float64(steps+1))
+		if v7 {
+			fracStep := math.Min(float64(k)/(fSteps+1.0), 1.0)
+			w[k] = 0.5 + 0.5*math.Cos(math.Pi*fracStep)
+		} else {
+			w[k] = 0.5 + 0.5*math.Cos(math.Pi*float64(k)/float64(steps+1))
+		}
 	}
 	// flowAt bilinearly samples both flow components with one index
 	// computation (the integration loop's hot spot).
@@ -753,7 +790,12 @@ func licTile(base []float64, n int, cfg Genome) []float64 {
 						ux, uy := flowAt(px, py)
 						// Plain sqrt: unit-scale vectors need none of
 						// math.Hypot's overflow care, which cost 13%.
-						if d := math.Sqrt(ux*ux + uy*uy); d > 1e-12 {
+						d := math.Sqrt(ux*ux + uy*uy)
+						if v7 {
+							if d > 1.0 {
+								ux, uy = ux/d, uy/d
+							}
+						} else if d > 1e-12 {
 							ux, uy = ux/d, uy/d
 						}
 						px, py = px+dir*ux, py+dir*uy
@@ -765,7 +807,7 @@ func licTile(base []float64, n int, cfg Genome) []float64 {
 			}
 		}
 	})
-	if cfg.RenderVersion >= 7 {
+	if v7 {
 		lic = boxBlurPeriodic(lic, m, 1)
 	}
 
@@ -821,9 +863,16 @@ func licFlow(base []float64, n, m int, cfg Genome) (vx, vy []float64) {
 				b[y*m+x] = sum / float64(k*k)
 			}
 		}
-		r := maxInt(1, int(math.Round(clampF(l.Smooth, 1, 40)*unit)))
-		for pass := 0; pass < 2; pass++ { // two box passes ~ Gaussian
-			b = boxBlurPeriodic(b, m, r)
+		if cfg.RenderVersion >= 7 {
+			rf := math.Max(1.0, clampF(l.Smooth, 1, 40)*unit)
+			for pass := 0; pass < 2; pass++ { // two box passes ~ Gaussian
+				b = boxBlurPeriodicFrac(b, m, rf)
+			}
+		} else {
+			r := maxInt(1, int(math.Round(clampF(l.Smooth, 1, 40)*unit)))
+			for pass := 0; pass < 2; pass++ { // two box passes ~ Gaussian
+				b = boxBlurPeriodic(b, m, r)
+			}
 		}
 		for y := 0; y < m; y++ {
 			for x := 0; x < m; x++ {
@@ -833,11 +882,23 @@ func licFlow(base []float64, n, m int, cfg Genome) (vx, vy []float64) {
 			}
 		}
 	}
-	for i := range vx {
-		if d := math.Hypot(vx[i], vy[i]); d > 1e-12 {
+	if cfg.RenderVersion >= 7 {
+		var sumD2 float64
+		for i := range vx {
+			sumD2 += vx[i]*vx[i] + vy[i]*vy[i]
+		}
+		eps := 1e-4 * math.Max(sumD2/float64(maxInt(1, len(vx))), 1e-24)
+		for i := range vx {
+			d := math.Sqrt(vx[i]*vx[i] + vy[i]*vy[i] + eps)
 			vx[i], vy[i] = vx[i]/d, vy[i]/d
-		} else {
-			vx[i], vy[i] = 1, 0
+		}
+	} else {
+		for i := range vx {
+			if d := math.Hypot(vx[i], vy[i]); d > 1e-12 {
+				vx[i], vy[i] = vx[i]/d, vy[i]/d
+			} else {
+				vx[i], vy[i] = 1, 0
+			}
 		}
 	}
 
@@ -866,6 +927,49 @@ func boxBlurPeriodic(f []float64, n, r int) []float64 {
 		for y := 0; y < n; y++ {
 			out[y*n+x] = s * inv
 			s += tmp[((y+r+1)%n)*n+x] - tmp[(((y-r)%n+n)%n)*n+x]
+		}
+	}
+	return out
+}
+
+// boxBlurPeriodicFrac is a periodic separable box blur supporting fractional
+// radius rf by weighting the outer ring [-r0-1, +r0+1] linearly by alpha = rf-r0.
+// This eliminates integer radius snapping during Morph/Params animations.
+func boxBlurPeriodicFrac(f []float64, n int, rf float64) []float64 {
+	if n < 4 {
+		return boxBlurPeriodic(f, n, 0)
+	}
+	rf = clampF(rf, 0, float64(maxInt(1, n/2-2)))
+	r0 := int(math.Floor(rf))
+	alpha := rf - float64(r0)
+	if alpha < 1e-9 {
+		return boxBlurPeriodic(f, n, r0)
+	}
+	tmp, out := make([]float64, n*n), make([]float64, n*n)
+	inv := 1.0 / (2.0*rf + 1.0)
+	for y := 0; y < n; y++ {
+		row := f[y*n : (y+1)*n]
+		var s float64
+		for k := -r0; k <= r0; k++ {
+			s += row[((k%n)+n)%n]
+		}
+		for x := 0; x < n; x++ {
+			leftOuter := row[((x-r0-1)%n+n)%n]
+			rightOuter := row[(x+r0+1)%n]
+			tmp[y*n+x] = (s + alpha*(leftOuter+rightOuter)) * inv
+			s += rightOuter - row[((x-r0)%n+n)%n]
+		}
+	}
+	for x := 0; x < n; x++ {
+		var s float64
+		for k := -r0; k <= r0; k++ {
+			s += tmp[(((k%n)+n)%n)*n+x]
+		}
+		for y := 0; y < n; y++ {
+			topOuter := tmp[(((y-r0-1)%n+n)%n)*n+x]
+			botOuter := tmp[((y+r0+1)%n)*n+x]
+			out[y*n+x] = (s + alpha*(topOuter+botOuter)) * inv
+			s += botOuter - tmp[(((y-r0)%n+n)%n)*n+x]
 		}
 	}
 	return out
@@ -940,17 +1044,21 @@ func applyCurlFlow(base []float64, n int, cfg Genome) {
 				}
 			}
 		}
-		r := clampi(int(math.Round(float64(m)/(6.0*scale))), 1, maxInt(1, m/4))
+		rf := clampF(float64(m)/(6.0*scale), 1.0, float64(maxInt(1, m/4)))
 		for pass := 0; pass < 2; pass++ {
-			psi = boxBlurPeriodic(psi, m, r)
+			psi = boxBlurPeriodicFrac(psi, m, rf)
 		}
 		standardize(psi)
 	} else {
 		psi = warpNoise(cfg.Seed+9501, scale, m)
 		if cfg.motionFlow > 0 {
 			psiB := warpNoise(cfg.Seed+9502, scale, m)
+			amp := math.Min(1.0, 0.65*cfg.motionFlow)
 			th := 2 * math.Pi * cfg.motionTau
-			c, s := math.Cos(th), math.Sin(th)
+			dx := amp * 0.5 * (math.Cos(th) - 1)
+			dy := amp * math.Sin(th)
+			nrm := math.Hypot(1+dx, dy)
+			c, s := (1+dx)/nrm, dy/nrm
 			for i := range psi {
 				psi[i] = psi[i]*c + psiB[i]*s
 			}
@@ -1147,6 +1255,20 @@ func cellPoints(p phaseSource, n int, jitter float64) [][3]float64 {
 	return pts
 }
 
+// reflectRange folds x smoothly inside [lo, hi] via triangle reflection,
+// preserving the pruned neighbor jitter box without hard clamping flat-spots.
+func reflectRange(x, lo, hi float64) float64 {
+	span := hi - lo
+	if span <= 1e-12 {
+		return 0.5 * (lo + hi)
+	}
+	d := math.Mod(math.Abs(x-lo), 2*span)
+	if d > span {
+		d = 2*span - d
+	}
+	return lo + d
+}
+
 // worleyTile computes the cellular field on an n x n periodic tile.
 func worleyTile(n int, cfg Genome) []float64 {
 	c := cfg.Cell
@@ -1164,16 +1286,25 @@ func worleyTile(n int, cfg Genome) []float64 {
 		}
 	}
 	if cfg.motionFlow > 0 {
-		// Live flow: every point swings to a second realization and back a
-		// whole number of times per loop. Blending two points of the same
-		// jitter box stays inside it, so the pruned neighbor search holds.
-		alt := cellPoints(src.offset(1), cells, jitter)
-		k := math.Max(1, math.Round(cfg.motionFlow))
-		w := (1 - math.Cos(2*math.Pi*k*cfg.motionTau)) / 2
-		for i := range pts {
-			for j := range pts[i] {
-				pts[i][j] += (alt[i][j] - pts[i][j]) * w
+		// Smooth orbital motion inside each cell's jitter box: preserves
+		// feature point dispersion and keeps Mode 3 shades steady.
+		amp := math.Min(1.0, 0.55*cfg.motionFlow)
+		turns := math.Max(1, math.Round(math.Max(1, cfg.motionFlow*0.75)))
+		if cfg.motionPeriod >= 4 {
+			maxK := float64(maxInt(1, cfg.motionPeriod/6))
+			if turns > maxK {
+				turns = maxK
 			}
+		}
+		th := 2 * math.Pi * turns * cfg.motionTau
+		lo, hi := 0.5-jitter/2, 0.5+jitter/2
+		rad := 0.22 * jitter * amp
+		for i := range pts {
+			ix, iy := i%cells, i/cells
+			ph := 2 * math.Pi * cellHash(src.seed, ix, iy, 11)
+			pts[i][0] = reflectRange(pts[i][0]+rad*(math.Cos(ph+th)-math.Cos(ph)), lo, hi)
+			pts[i][1] = reflectRange(pts[i][1]+rad*(math.Sin(ph+th)-math.Sin(ph)), lo, hi)
+			pts[i][2] = clampF(pts[i][2]+0.03*amp*(math.Sin(ph+th)-math.Sin(ph)), 0, 1)
 		}
 	}
 	if cfg.motionMorph > 0 {
@@ -1189,10 +1320,11 @@ func worleyTile(n int, cfg Genome) []float64 {
 	}
 	out := make([]float64, n*n)
 	scale := float64(cells) / float64(n) // tile pixels -> cell units
+	smoothEdge := cfg.RenderVersion >= 7
 	parallelRows(n, func(ya, yb int) {
 		for y := ya; y < yb; y++ {
 			for x := 0; x < n; x++ {
-				out[y*n+x] = worleyAt((float64(x)+0.5)*scale, (float64(y)+0.5)*scale, cells, pts, c.Metric, c.Mode, jitter)
+				out[y*n+x] = worleyAtScaled((float64(x)+0.5)*scale, (float64(y)+0.5)*scale, cells, pts, c.Metric, c.Mode, jitter, scale, smoothEdge)
 			}
 		}
 	})
@@ -1223,13 +1355,14 @@ func absInt(v int) int {
 }
 
 // worleyAt evaluates the cellular field at (fx, fy) in cell units on a
-// periodic cells x cells lattice, for points jittered by jitter. A 5x5
-// neighborhood: with full jitter the second-nearest point (F2), and under
-// Manhattan even the nearest, can lie two cells away. Cells are visited
-// nearest-first and skipped when the closest a point inside their jitter
-// box could be cannot beat the current F1 (modes 1, 3) or F2 (mode 2),
-// which is exact. Euclidean distances compare squared.
+// periodic cells x cells lattice, for points jittered by jitter.
 func worleyAt(fx, fy float64, cells int, pts [][3]float64, metric, mode int, jitter float64) float64 {
+	return worleyAtScaled(fx, fy, cells, pts, metric, mode, jitter, 0, false)
+}
+
+// worleyAtScaled evaluates the cellular field with optional analytical Voronoi
+// border anti-aliasing (mode 3, v7+) across width 2.5*scale cell units.
+func worleyAtScaled(fx, fy float64, cells int, pts [][3]float64, metric, mode int, jitter, scale float64, smoothEdge bool) float64 {
 	cx, cy := int(math.Floor(fx)), int(math.Floor(fy))
 	lo, hi := 0.5-jitter/2, 0.5+jitter/2 // cell-local range of a point
 	// dist uses plain comparisons, not math.Max: inputs are never NaN, and
@@ -1246,11 +1379,12 @@ func worleyAt(fx, fy float64, cells int, pts [][3]float64, metric, mode int, jit
 		}
 		return dx*dx + dy*dy // squared; rooted at the end
 	}
-	f1, f2, val := math.Inf(1), math.Inf(1), 0.0
+	needF2 := mode == 2 || (mode == 3 && smoothEdge)
+	f1, f2, val, val2 := math.Inf(1), math.Inf(1), 0.0, 0.0
 	for _, o := range worleyOrder {
 		ix, iy := cx+o[0], cy+o[1]
 		bound := f1
-		if mode == 2 {
+		if needF2 {
 			bound = f2
 		}
 		// Gap from the query to the cell's jitter box, per axis.
@@ -1285,9 +1419,9 @@ func worleyAt(fx, fy float64, cells int, pts [][3]float64, metric, mode int, jit
 		}
 		d := dist(dx, dy)
 		if d < f1 {
-			f1, f2, val = d, f1, p[2]
+			f1, f2, val, val2 = d, f1, p[2], val
 		} else if d < f2 {
-			f2 = d
+			f2, val2 = d, p[2]
 		}
 	}
 	if metric == 0 {
@@ -1297,6 +1431,13 @@ func worleyAt(fx, fy float64, cells int, pts [][3]float64, metric, mode int, jit
 	case 2:
 		return f2 - f1
 	case 3:
+		if smoothEdge && f2 < math.Inf(1) {
+			band := 2.5 * scale
+			if band > 1e-9 {
+				w := smoothstep01(0.5 + (f2-f1)/band)
+				return val2 + (val-val2)*w
+			}
+		}
 		return val
 	}
 	return f1
@@ -1371,12 +1512,54 @@ func layerGenome(cfg Genome) Genome {
 	g.BandLimit, g.AxisStretch, g.SpecRot = l.BandLimit, l.AxisStretch, l.SpecRot
 	g.ConeAngle, g.ConeWidth = l.ConeAngle, l.ConeWidth
 	g.SpikeCount = 0
+	g.phaseLock = cfg.layerPhaseLock
+	g.phaseRot, g.phaseStretch = cfg.layerPhaseRot, cfg.layerPhaseStretch
 	g.Seed += 7001
 	if g.phases().blended() {
 		g.SeedB += 7001
 	}
 	g.phaseTo = g.phaseTo.offset(7001)
 	return g
+}
+
+// meanSD returns the arithmetic mean and standard deviation of f.
+func meanSD(f []float64) (mean, sd float64) {
+	if len(f) == 0 {
+		return 0, 1
+	}
+	for _, v := range f {
+		mean += v
+	}
+	mean /= float64(len(f))
+	var sq float64
+	for _, v := range f {
+		d := v - mean
+		sq += d * d
+	}
+	sd = math.Sqrt(sq / float64(len(f)))
+	if sd < 1e-12 {
+		sd = 1
+	}
+	return mean, sd
+}
+
+// matchMeanSD affinely rescales f in place so its mean and standard deviation
+// match (wantMean, wantSD).
+func matchMeanSD(f []float64, wantMean, wantSD float64) {
+	if len(f) == 0 {
+		return
+	}
+	if wantSD < 1e-12 {
+		wantSD = 1
+	}
+	m, sd := meanSD(f)
+	if m == wantMean && sd == wantSD {
+		return
+	}
+	scale := wantSD / sd
+	for i := range f {
+		f[i] = wantMean + (f[i]-m)*scale
+	}
 }
 
 // standardize shifts and scales a field to zero mean and unit std.
@@ -1564,6 +1747,14 @@ func animateGenome(g Genome, m MotionSpec, tau float64) Genome {
 		g.motionFlow, g.motionTau = m.Flow, tau
 	}
 	if m.Morph > 0 && g.RD.Mode == 0 && g.LumaRef == "" {
+		if !g.phaseLock {
+			g.phaseLock = true
+			g.phaseRot, g.phaseStretch = g.SpecRot, g.AxisStretch
+		}
+		if g.Layer.Mode > 0 && !g.layerPhaseLock {
+			g.layerPhaseLock = true
+			g.layerPhaseRot, g.layerPhaseStretch = g.Layer.SpecRot, g.Layer.AxisStretch
+		}
 		g = morphGenes(g, m.Morph, tau)
 		g.motionMorph, g.motionTau = m.Morph, tau
 	}
@@ -1658,14 +1849,21 @@ func morphPhase(seed int64, x, y int, t morphTrig) float64 {
 	return (cellHash(seed, x, y, 21)*2-1)*t.c + (cellHash(seed, x, y, 22)*2-1)*t.s
 }
 
-// flowTurns is how many whole turns spectral bin (x, y) at radial
-// frequency f (cycles per tile) makes per loop: more for finer detail, so
-// small features churn while large shapes drift slowly, with a random
-// sign per bin so the motion boils instead of sliding as a wave. Integer
-// turns make the loop seamless.
-func flowTurns(x, y int, f, strength float64) float64 {
-	effF := math.Min(f, 36.0) // cap spin rate above 36 cycles/tile
+// flowTurns is how many whole turns spectral bin (x, y) at lattice radial
+// frequency f0 (cycles per tile) makes per loop: more for finer detail, so
+// small features churn while large shapes drift slowly, with a random sign
+// per bin so the motion boils instead of sliding as a wave. Integer turns make
+// the loop seamless; when period >= 4, turns per loop are capped below
+// temporal Nyquist so short loops do not strobe.
+func flowTurns(x, y int, f0, strength float64, period int) float64 {
+	effF := math.Min(f0, 36.0) // cap spin rate above 36 cycles/tile
 	k := math.Round(strength * math.Sqrt(effF/4))
+	if period >= 4 {
+		maxK := float64(maxInt(1, period/6))
+		if k > maxK {
+			k = maxK
+		}
+	}
 	if cellHash(1, x, y, 9) < 0.5 {
 		k = -k
 	}
@@ -2549,6 +2747,29 @@ func applyTransform(t float64, cfg Genome) float64 {
 	return t
 }
 
+// spectralBinExponent returns the radial spectral slope at frequency f.
+// On v7+, it blends smoothly from Exponent to ExponentHi across [0.65*corner,
+// 1.35*corner] so animating BreakFreq, AxisStretch, or SpecRot never causes
+// Fourier bin amplitudes to pop discontinuously.
+func spectralBinExponent(c Genome, f float64, refHalf int) float64 {
+	if c.BreakFreq <= 0.001 {
+		return c.Exponent
+	}
+	corner := float64(refHalf) * c.BreakFreq
+	if c.RenderVersion >= 7 {
+		lo := 0.65 * corner
+		if f <= lo {
+			return c.Exponent
+		}
+		w := smoothstep01((f - lo) / (0.70 * corner))
+		return c.Exponent + (c.ExponentHi-c.Exponent)*w
+	}
+	if f > corner {
+		return c.ExponentHi
+	}
+	return c.Exponent
+}
+
 // synthChannel generates a single noise field by shaping random complex
 // coefficients directly in the frequency domain, then doing ONE inverse FFT.
 // (The old path did: white noise -> forward FFT -> shape -> inverse FFT.
@@ -2566,6 +2787,8 @@ func synthChannel(padW, padH int, rng *rand.Rand, cfg Genome) []float64 {
 	if cfg.scoutTile > 0 {
 		refHalf, refPadH = fieldTile/2, fieldTile
 	}
+	f0Scale := float64(refHalf) / float64(maxInt(halfW, 1))
+	v7 := cfg.RenderVersion >= 7
 
 	// Phase realizations. Each source draws ONE phase per bin, at exactly
 	// the same points of the same traversal, so bin (x,y) of every
@@ -2634,6 +2857,11 @@ func synthChannel(padW, padH int, rng *rand.Rand, cfg Genome) []float64 {
 	// Spectral rotation + directional cone (precomputed factors).
 	rot := cfg.SpecRot
 	cr, ci := math.Cos(rot), math.Sin(rot)
+	pRot, pStretch := rot, stretch
+	if cfg.phaseLock {
+		pRot, pStretch = cfg.phaseRot, cfg.phaseStretch
+	}
+	pcr, pci := math.Cos(pRot), math.Sin(pRot)
 	coneOn := cfg.ConeWidth > 0.001 && cfg.ConeWidth < 0.999
 	halfCone := cfg.ConeWidth * math.Pi
 
@@ -2657,15 +2885,22 @@ func synthChannel(padW, padH int, rng *rand.Rand, cfg Genome) []float64 {
 		fv0 := freqCoord(y, padH)
 		for x := 0; x <= xmax; x++ {
 			xm := (padW - x) % padW
-			fu := freqCoord(x, padW)
-			fv := fv0
-			if rot != 0 {
-				fu, fv = fu*cr-fv*ci, fu*ci+fv*cr
-			}
-			fvv := fv * stretch // anisotropy: directional frequency scaling
-			f := math.Sqrt(fu*fu + fvv*fvv)
-			if f < 0.5 || (selfRow && xm == x) {
-				continue
+			if v7 {
+				if (x == 0 && y == 0) || (selfRow && xm == x) {
+					continue
+				}
+			} else {
+				pu := freqCoord(x, padW)
+				pv := fv0
+				if pRot != 0 {
+					pu, pv = pu*pcr-pv*pci, pu*pci+pv*pcr
+				}
+				pvv := pv * pStretch // anisotropy: directional frequency scaling
+				fSkip := math.Sqrt(pu*pu + pvv*pvv)
+				if fSkip < 0.5 || (selfRow && xm == x) {
+					result[y*padW+x] = math.NaN()
+					continue
+				}
 			}
 			phase := drawPhase(rng, rngSelfB, selfBlend)
 			if rngTo != nil {
@@ -2689,27 +2924,36 @@ func synthChannel(padW, padH int, rng *rand.Rand, cfg Genome) []float64 {
 			fv0 := freqCoord(y, padH)
 			for x := 0; x <= xmax; x++ {
 				xm := (padW - x) % padW
-				fu := freqCoord(x, padW)
-				fv := fv0
+				fu0 := freqCoord(x, padW)
+				fu, fv := fu0, fv0
 				if rot != 0 {
 					fu, fv = fu*cr-fv*ci, fu*ci+fv*cr
 				}
 				fvv := fv * stretch // anisotropy: directional frequency scaling
 				f := math.Sqrt(fu*fu + fvv*fvv)
-				if f < 0.5 {
+				if v7 {
+					if x == 0 && y == 0 {
+						continue // kill DC
+					}
+				} else if f < 0.5 {
 					continue // kill DC and the lowest bin
 				}
-				// Spectral breakpoint: past BreakFreq*maxFreq switch to the
-				// high-frequency exponent. This decouples large-scale billows
-				// from fine-grain roughness.
-				e := cfg.Exponent
-				if cfg.BreakFreq > 0.001 {
-					corner := float64(refHalf) * cfg.BreakFreq
-					if f > corner {
-						e = cfg.ExponentHi
+				// Spectral breakpoint: transition to ExponentHi above BreakFreq*maxFreq.
+				e := spectralBinExponent(cfg, f, refHalf)
+				fEff := f
+				taper := 1.0
+				if v7 {
+					if fEff < 0.35 {
+						fEff = 0.35
+					}
+					if f < 0.75 {
+						taper = smoothstep01((f - 0.15) / 0.60)
 					}
 				}
-				amp := 1.0 / math.Pow(f, e/2.0)
+				amp := 1.0 / math.Pow(fEff, e/2.0)
+				if taper < 1.0 {
+					amp *= taper
+				}
 				for i := range spikes {
 					if spikes[i].x == x && spikes[i].y == y {
 						amp *= spikes[i].boost
@@ -2741,11 +2985,19 @@ func synthChannel(padW, padH int, rng *rand.Rand, cfg Genome) []float64 {
 					continue
 				}
 				phase := result[y*padW+x]
+				if math.IsNaN(phase) {
+					phase = 2 * math.Pi * cellHash(cfg.Seed, x, y, 77)
+				}
 				if cfg.motionFlow > 0 {
-					phase += flowTurns(x, y, f, cfg.motionFlow) * 2 * math.Pi * cfg.motionTau
+					f0 := math.Hypot(fu0, fv0) * f0Scale
+					phase += flowTurns(x, y, f0, cfg.motionFlow, cfg.motionPeriod) * 2 * math.Pi * cfg.motionTau
 				}
 				if cfg.motionMorph > 0 {
-					phase += morphPhase(cfg.Seed, x, y, mt)
+					mp := morphPhase(cfg.Seed, x, y, mt)
+					if cfg.phaseTo.seed != 0 {
+						mp = mp*(1-phaseBlend) + morphPhase(cfg.phaseTo.seed, x, y, mt)*phaseBlend
+					}
+					phase += mp
 				}
 				v := complex(amp*math.Cos(phase), amp*math.Sin(phase))
 				data[y][x] = v
@@ -2786,6 +3038,8 @@ func synthPair(padW, padH int, rngA *rand.Rand, cfgA Genome, rngB *rand.Rand, cf
 	if cfg.scoutTile > 0 {
 		refHalf, refPadH = fieldTile/2, fieldTile
 	}
+	f0Scale := float64(refHalf) / float64(maxInt(halfW, 1))
+	v7 := cfg.RenderVersion >= 7
 
 	// Per-channel phase sources and exponents (see synthChannel).
 	type channel struct {
@@ -2823,20 +3077,18 @@ func synthPair(padW, padH int, rngA *rand.Rand, cfgA Genome, rngB *rand.Rand, cf
 		}
 		return phase
 	}
-	motionPhaseOf := func(ch *channel, phase float64, x, y int, f float64) float64 {
+	motionPhaseOf := func(ch *channel, phase float64, x, y int, f0 float64) float64 {
 		if ch.cfg.motionFlow > 0 {
-			phase += flowTurns(x, y, f, ch.cfg.motionFlow) * 2 * math.Pi * ch.cfg.motionTau
+			phase += flowTurns(x, y, f0, ch.cfg.motionFlow, ch.cfg.motionPeriod) * 2 * math.Pi * ch.cfg.motionTau
 		}
 		if ch.cfg.motionMorph > 0 {
-			phase += morphPhase(ch.cfg.Seed, x, y, ch.mt)
+			mp := morphPhase(ch.cfg.Seed, x, y, ch.mt)
+			if ch.to != nil {
+				mp = mp*(1-ch.phaseBlend) + morphPhase(ch.cfg.phaseTo.seed, x, y, ch.mt)*ch.phaseBlend
+			}
+			phase += mp
 		}
 		return phase
-	}
-	exponentOf := func(c Genome, f float64) float64 {
-		if c.BreakFreq > 0.001 && f > float64(refHalf)*c.BreakFreq {
-			return c.ExponentHi
-		}
-		return c.Exponent
 	}
 
 	// Spikes: same placement as synthChannel (shared by both channels).
@@ -2871,6 +3123,11 @@ func synthPair(padW, padH int, rngA *rand.Rand, cfgA Genome, rngB *rand.Rand, cf
 
 	rot := cfg.SpecRot
 	cr, ci := math.Cos(rot), math.Sin(rot)
+	pRot, pStretch := rot, stretch
+	if cfg.phaseLock {
+		pRot, pStretch = cfg.phaseRot, cfg.phaseStretch
+	}
+	pcr, pci := math.Cos(pRot), math.Sin(pRot)
 	coneOn := cfg.ConeWidth > 0.001 && cfg.ConeWidth < 0.999
 	halfCone := cfg.ConeWidth * math.Pi
 
@@ -2886,15 +3143,22 @@ func synthPair(padW, padH int, rngA *rand.Rand, cfgA Genome, rngB *rand.Rand, cf
 		fv0 := freqCoord(y, padH)
 		for x := 0; x <= xmax; x++ {
 			xm := (padW - x) % padW
-			fu := freqCoord(x, padW)
-			fv := fv0
-			if rot != 0 {
-				fu, fv = fu*cr-fv*ci, fu*ci+fv*cr
-			}
-			fvv := fv * stretch
-			f := math.Sqrt(fu*fu + fvv*fvv)
-			if f < 0.5 || (selfRow && xm == x) {
-				continue
+			if v7 {
+				if (x == 0 && y == 0) || (selfRow && xm == x) {
+					continue
+				}
+			} else {
+				pu := freqCoord(x, padW)
+				pv := fv0
+				if pRot != 0 {
+					pu, pv = pu*pcr-pv*pci, pu*pci+pv*pcr
+				}
+				pvv := pv * pStretch
+				fSkip := math.Sqrt(pu*pu + pvv*pvv)
+				if fSkip < 0.5 || (selfRow && xm == x) {
+					a[y*padW+x], b[y*padW+x] = math.NaN(), math.NaN()
+					continue
+				}
 			}
 			a[y*padW+x] = basePhaseOf(chans[0])
 			b[y*padW+x] = basePhaseOf(chans[1])
@@ -2912,14 +3176,18 @@ func synthPair(padW, padH int, rngA *rand.Rand, cfgA Genome, rngB *rand.Rand, cf
 			fv0 := freqCoord(y, padH)
 			for x := 0; x <= xmax; x++ {
 				xm := (padW - x) % padW
-				fu := freqCoord(x, padW)
-				fv := fv0
+				fu0 := freqCoord(x, padW)
+				fu, fv := fu0, fv0
 				if rot != 0 {
 					fu, fv = fu*cr-fv*ci, fu*ci+fv*cr
 				}
 				fvv := fv * stretch
 				f := math.Sqrt(fu*fu + fvv*fvv)
-				if f < 0.5 {
+				if v7 {
+					if x == 0 && y == 0 {
+						continue
+					}
+				} else if f < 0.5 {
 					continue
 				}
 				// Shared factors, applied to each channel in synthChannel's order.
@@ -2949,12 +3217,25 @@ func synthPair(padW, padH int, rngA *rand.Rand, cfgA Genome, rngB *rand.Rand, cf
 						cone, hasCone = math.Exp(-3.0*(d-halfCone)), true
 					}
 				}
+				fEff := f
+				taper := 1.0
+				if v7 {
+					if fEff < 0.35 {
+						fEff = 0.35
+					}
+					if f < 0.75 {
+						taper = smoothstep01((f - 0.15) / 0.60)
+					}
+				}
 				// f^(-e/2) as exp(-e/2 * ln f), one log shared by both channels
 				// (cheaper than Pow; differs only in rounding, like the FFT).
 				var amps [2]float64
-				lf := math.Log(f)
+				lf := math.Log(fEff)
 				for c, ch := range chans {
-					amp := math.Exp(-exponentOf(ch.cfg, f) / 2.0 * lf)
+					amp := math.Exp(-spectralBinExponent(ch.cfg, f, refHalf) / 2.0 * lf)
+					if taper < 1.0 {
+						amp *= taper
+					}
 					if hasSpike {
 						amp *= spike
 					}
@@ -2971,9 +3252,16 @@ func synthPair(padW, padH int, rngA *rand.Rand, cfgA Genome, rngB *rand.Rand, cf
 					continue
 				}
 				rawPh := [2]float64{a[y*padW+x], b[y*padW+x]}
+				if math.IsNaN(rawPh[0]) {
+					rawPh[0] = 2 * math.Pi * cellHash(chans[0].cfg.Seed, x, y, 77)
+				}
+				if math.IsNaN(rawPh[1]) {
+					rawPh[1] = 2 * math.Pi * cellHash(chans[1].cfg.Seed, x, y, 77)
+				}
+				f0 := math.Hypot(fu0, fv0) * f0Scale
 				var va, vb complex128
 				for c, ch := range chans {
-					sn, cs := math.Sincos(motionPhaseOf(ch, rawPh[c], x, y, f))
+					sn, cs := math.Sincos(motionPhaseOf(ch, rawPh[c], x, y, f0))
 					v := complex(amps[c]*cs, amps[c]*sn)
 					if c == 0 {
 						va = v
@@ -3193,11 +3481,15 @@ func spectralField(width, height int, rng *rand.Rand, cfg Genome) specField {
 		if cfg.Lic.Mode > 0 {
 			stage("lic", func() { applyLic(canonical, padT, cfg) })
 		}
-		if cfg.motionMorph > 0 {
-			// Shape-shifting genes change the field's overall amplitude (a
-			// steeper slope is a louder field); normalization is affine-
-			// invariant, so standardizing changes nothing but keeps every
-			// frame on the range frozen at the cell's first frame.
+		if cfg.canonCapture != nil {
+			m, sd := meanSD(canonical)
+			*cfg.canonCapture = [2]float64{m, sd}
+		} else if cfg.canonFix {
+			matchMeanSD(canonical, cfg.canonMean, cfg.canonSD)
+		} else if cfg.motionMorph > 0 || cfg.motionFlow > 0 || cfg.phaseTo.seed != 0 {
+			// Shape-shifting / flow changes the field's overall amplitude;
+			// normalization is affine-invariant, so standardizing keeps every
+			// frame on a consistent amplitude scale.
 			standardize(canonical)
 		}
 		return canonical
@@ -3265,14 +3557,14 @@ func spectralField(width, height int, rng *rand.Rand, cfg Genome) specField {
 		}
 		if chromaRaw != nil {
 			stage("resample", func() {
-				both := resampleTileN([][]float64{canonical, chromaRaw}, tile, padT, width, height, padW, height, tw, tf,
-					cfg.driftU*float64(tile), cfg.driftV*float64(tile))
+				both := resampleTileNV([][]float64{canonical, chromaRaw}, tile, padT, width, height, padW, height, tw, tf,
+					cfg.driftU*float64(tile), cfg.driftV*float64(tile), cfg.RenderVersion >= 7)
 				luminance, chromaResampled = both[0], both[1]
 			})
 		} else {
 			stage("resample", func() {
-				luminance = resampleTileN([][]float64{canonical}, tile, padT, width, height, padW, height, tw, tf,
-					cfg.driftU*float64(tile), cfg.driftV*float64(tile))[0]
+				luminance = resampleTileNV([][]float64{canonical}, tile, padT, width, height, padW, height, tw, tf,
+					cfg.driftU*float64(tile), cfg.driftV*float64(tile), cfg.RenderVersion >= 7)[0]
 			})
 		}
 		foldedOnTile = tf != nil
@@ -3305,7 +3597,19 @@ func spectralField(width, height int, rng *rand.Rand, cfg Genome) specField {
 	// palette cannot express.
 	var chromaField []float64
 	if chromaRaw != nil {
-		cmn, cmx := minMax(chromaRaw)
+		if cfg.chromaStatsCapture != nil {
+			cm, csd := meanSD(chromaRaw)
+			*cfg.chromaStatsCapture = [2]float64{cm, csd}
+		}
+		var cmn, cmx float64
+		if cfg.chromaFix {
+			cmn, cmx = cfg.chromaLo, cfg.chromaHi
+		} else {
+			cmn, cmx = minMax(chromaRaw)
+			if cfg.chromaCapture != nil {
+				*cfg.chromaCapture = [2]float64{cmn, cmx}
+			}
+		}
 		crange := cmx - cmn
 		if crange < 1e-10 {
 			crange = 1
@@ -3314,8 +3618,33 @@ func spectralField(width, height int, rng *rand.Rand, cfg Genome) specField {
 		if chromaField == nil { // match mode: no shared tile pass
 			chromaField = resampleTile(chromaRaw, tile, nextPow2(tile), width, height, padW, padH, tw, tf)
 		}
-		for i := range chromaField {
-			chromaField[i] = (chromaField[i]-cmn)/crange*2.0 - 1.0
+		matched := false
+		if cfg.chromaFix && cfg.tileCache == nil {
+			m, sd := meanSD(chromaRaw)
+			if m != cfg.chromaMean || sd != cfg.chromaSD {
+				if sd < 1e-12 {
+					sd = 1
+				}
+				wantSD := cfg.chromaSD
+				if wantSD < 1e-12 {
+					wantSD = 1
+				}
+				scale := wantSD / sd
+				for i := range chromaField {
+					val := cfg.chromaMean + (chromaField[i]-m)*scale
+					chromaField[i] = clampF((val-cmn)/crange*2.0-1.0, -1.0, 1.0)
+				}
+				matched = true
+			}
+		}
+		if !matched {
+			for i := range chromaField {
+				if cfg.chromaFix {
+					chromaField[i] = clampF((chromaField[i]-cmn)/crange*2.0-1.0, -1.0, 1.0)
+				} else {
+					chromaField[i] = (chromaField[i]-cmn)/crange*2.0 - 1.0
+				}
+			}
 		}
 	}
 
@@ -3535,11 +3864,12 @@ func colorizeFloat(f specField, rng *rand.Rand, cfg Genome) *image.RGBA {
 			for x := 0; x < width; x++ {
 				idx := y*padW + x
 				var gx, gy, gradMag, worldGrad float64
+				var x0, x1, y0, y1 int
 				if needSlope {
-					x0 := maxInt(0, x-reliefSpan)
-					x1 := minInt(width-1, x+reliefSpan)
-					y0 := maxInt(0, y-reliefSpan)
-					y1 := minInt(height-1, y+reliefSpan)
+					x0 = maxInt(0, x-reliefSpan)
+					x1 = minInt(width-1, x+reliefSpan)
+					y0 = maxInt(0, y-reliefSpan)
+					y1 = minInt(height-1, y+reliefSpan)
 					gx = float64(lum[y*padW+x1]-lum[y*padW+x0]) / float64(maxInt(1, x1-x0))
 					gy = float64(lum[y1*padW+x]-lum[y0*padW+x]) / float64(maxInt(1, y1-y0))
 					gradMag = math.Hypot(gx, gy)
@@ -3552,9 +3882,15 @@ func colorizeFloat(f specField, rng *rand.Rand, cfg Genome) *image.RGBA {
 					lum01 = clampF(lum01+cfg.ReliefStrength*reliefGain*(dxl*lx+dyl*ly), 0, 1)
 				}
 				if isoOn {
-					omega := cfg.Iso.Count * gradMag
+					isoGrad := gradMag
+					if cfg.Transform != 0 {
+						gxT := (applyTransform(float64(lum[y*padW+x1]), cfg) - applyTransform(float64(lum[y*padW+x0]), cfg)) / float64(maxInt(1, x1-x0))
+						gyT := (applyTransform(float64(lum[y1*padW+x]), cfg) - applyTransform(float64(lum[y0*padW+x]), cfg)) / float64(maxInt(1, y1-y0))
+						isoGrad = math.Max(gradMag, math.Hypot(gxT, gyT))
+					}
+					omega := cfg.Iso.Count * isoGrad
 					aa := math.Exp(-18.0 * omega * omega)
-					sNorm := worldGrad * cfg.Iso.Count * 0.45
+					sNorm := isoGrad * reliefGain * cfg.Iso.Count * 0.45
 					cw := 1.0 / math.Sqrt(1.0+sNorm*sNorm)
 					phase := 2.0 * math.Pi * cfg.Iso.Count * lum01
 					band := math.Tanh(isoSharp*math.Sin(phase)) * isoTanhInv
@@ -3656,6 +3992,10 @@ type multiSampler func(u, v float64, out []float64)
 // fold and warp: the live-motion drift, a rigid slide of the periodic
 // texture under the frame. Zero for still renders.
 func resampleTileN(srcs [][]float64, tile, srcStride, dw, dh, dstStride, dstRows int, warp *tileWarp, fold *tileFold, offU, offV float64) [][]float64 {
+	return resampleTileNV(srcs, tile, srcStride, dw, dh, dstStride, dstRows, warp, fold, offU, offV, false)
+}
+
+func resampleTileNV(srcs [][]float64, tile, srcStride, dw, dh, dstStride, dstRows int, warp *tileWarp, fold *tileFold, offU, offV float64, smoothTaps bool) [][]float64 {
 	nf := len(srcs)
 	outs := make([][]float64, nf)
 	for k := range outs {
@@ -3733,11 +4073,11 @@ func resampleTileN(srcs [][]float64, tile, srcStride, dw, dh, dstStride, dstRows
 		if warp != nil {
 			xf = func(u, v float64) (float64, float64) { return warp.apply(fold.apply(u, v)) }
 		}
-		resampleWarped(outs, fast, xf, ft, wpp, dw, dh, dstStride, dstRows, true)
+		resampleWarped(outs, fast, xf, ft, wpp, dw, dh, dstStride, dstRows, true, smoothTaps)
 		return outs
 	}
 	if warp != nil && warp.interp {
-		resampleWarped(outs, fast, warp.apply, ft, wpp, dw, dh, dstStride, dstRows, false)
+		resampleWarped(outs, fast, warp.apply, ft, wpp, dw, dh, dstStride, dstRows, false, smoothTaps)
 		return outs
 	}
 	ns := int(wpp) + 1                  // supersampling taps per axis (>=1)
@@ -3909,7 +4249,7 @@ func warpNoise(seed int64, scale float64, n int) []float64 {
 // away on either side is rendered with the exact per-tap footprint, which
 // is always correct, so the threshold trades only speed.
 func resampleWarped(outs [][]float64, samp multiSampler, xf func(u, v float64) (float64, float64),
-	ft, wpp float64, dw, dh, dstStride, dstRows int, seams bool) {
+	ft, wpp float64, dw, dh, dstStride, dstRows int, seams, smoothTaps bool) {
 	nf := len(outs)
 	type pt struct{ u, v float64 }
 	center := func(l, n int) float64 { return ft/2 + (float64(l)+0.5-float64(n)/2)*wpp }
@@ -3966,6 +4306,46 @@ func resampleWarped(outs [][]float64, samp multiSampler, xf func(u, v float64) (
 				}
 				lenX := math.Hypot(mid[i+1].u-mid[i-1].u, mid[i+1].v-mid[i-1].v) / 2
 				lenY := math.Hypot(dn[i].u-up[i].u, dn[i].v-up[i].v) / 2
+				if smoothTaps && lenX < 2.0 && lenY < 2.0 {
+					if lenX <= 0.75 && lenY <= 0.75 {
+						samp(c.u, c.v, acc)
+						put(y*dstStride + x)
+						continue
+					}
+					hx := 0.25 * clampF(lenX-0.75, 0, 1)
+					hy := 0.25 * clampF(lenY-0.75, 0, 1)
+					for k := range acc {
+						acc[k] = 0
+					}
+					for ky := 0; ky < 2; ky++ {
+						sy := hy
+						r0, r1, fy := mid, dn, sy
+						if ky == 0 {
+							sy = -hy
+							r0, r1, fy = up, mid, sy+1
+						}
+						for kx := 0; kx < 2; kx++ {
+							sx := hx
+							j0, fx := i, sx
+							if kx == 0 {
+								sx = -hx
+								j0, fx = i-1, sx+1
+							}
+							a, b, cc, d := r0[j0], r0[j0+1], r1[j0], r1[j0+1]
+							u := (a.u*(1-fx)+b.u*fx)*(1-fy) + (cc.u*(1-fx)+d.u*fx)*fy
+							v := (a.v*(1-fx)+b.v*fx)*(1-fy) + (cc.v*(1-fx)+d.v*fx)*fy
+							samp(u, v, tmp)
+							for k := range acc {
+								acc[k] += tmp[k]
+							}
+						}
+					}
+					for k := range acc {
+						acc[k] *= 0.25
+					}
+					put(y*dstStride + x)
+					continue
+				}
 				nx := clampi(int(lenX)+1, 1, maxWarpTaps)
 				ny := clampi(int(lenY)+1, 1, maxWarpTaps)
 				if nx == 1 && ny == 1 {
@@ -4205,6 +4585,23 @@ type normCtl struct {
 // well under one 8-bit level.
 const rankQuantiles = 4096
 
+func captureQuantTable(valid []float64, dst *[]float64) {
+	if dst == nil || len(valid) == 0 {
+		return
+	}
+	sorted := append([]float64(nil), valid...)
+	sort.Float64s(sorted)
+	den := float64(len(sorted) - 1)
+	if den < 1 {
+		den = 1
+	}
+	q := make([]float64, rankQuantiles+1)
+	for k := range q {
+		q[k] = sorted[int(math.Round(float64(k)*den/rankQuantiles))]
+	}
+	*dst = q
+}
+
 func normalize255(data []float64, mode int, width, height, padW int, nc normCtl) ([]byte, []float32) {
 	result := make([]byte, len(data))
 	resultF := make([]float32, len(data))
@@ -4225,6 +4622,15 @@ func normalize255(data []float64, mode int, width, height, padW int, nc normCtl)
 		}
 		if nc.capture != nil {
 			nc.capture[0], nc.capture[1] = lo, hi
+		}
+		if nc.captureQuant != nil {
+			valid := make([]float64, width*height)
+			parallelRows(height, func(ya, yb int) {
+				for y := ya; y < yb; y++ {
+					copy(valid[y*width:(y+1)*width], data[y*padW:y*padW+width])
+				}
+			})
+			captureQuantTable(valid, nc.captureQuant)
 		}
 		rangeVal := hi - lo
 		if rangeVal < 1e-10 {
@@ -4346,11 +4752,24 @@ func normalizeRegion(data []float64, mode int, nc normCtl) []float64 {
 		lo, hi = nc.lo, nc.hi
 	} else {
 		lo, hi = minMaxParallel(data)
-		if mode == 1 {
+		if mode == 1 || nc.captureQuant != nil {
 			sorted := append([]float64(nil), data...)
 			sort.Float64s(sorted)
-			lo = sorted[int(float64(len(sorted)-1)*0.01)]
-			hi = sorted[int(float64(len(sorted)-1)*0.99)]
+			if nc.captureQuant != nil {
+				den := float64(len(sorted) - 1)
+				if den < 1 {
+					den = 1
+				}
+				q := make([]float64, rankQuantiles+1)
+				for k := range q {
+					q[k] = sorted[int(math.Round(float64(k)*den/rankQuantiles))]
+				}
+				*nc.captureQuant = q
+			}
+			if mode == 1 {
+				lo = sorted[int(float64(len(sorted)-1)*0.01)]
+				hi = sorted[int(float64(len(sorted)-1)*0.99)]
+			}
 		}
 	}
 	if nc.capture != nil {
@@ -5968,6 +6387,14 @@ func lerpPhase(a, b, t float64) float64 {
 //	       render of B (fix 4) so the morph always ENDS at cell B.
 func interpolateGenomes(genomeA, genomeB Genome, progress float64) Genome {
 	out := genomeA
+	if !out.phaseLock {
+		out.phaseLock = true
+		out.phaseRot, out.phaseStretch = genomeA.SpecRot, genomeA.AxisStretch
+	}
+	if genomeA.Layer.Mode > 0 && !out.layerPhaseLock {
+		out.layerPhaseLock = true
+		out.layerPhaseRot, out.layerPhaseStretch = genomeA.Layer.SpecRot, genomeA.Layer.AxisStretch
+	}
 
 	// lerp for scalar genes, bounded by the two endpoints so overshoot
 	// easings stay in range. Fixed gene ranges are NOT imposed: they
@@ -6111,9 +6538,9 @@ func blendImages(a, b *image.RGBA, t float64) *image.RGBA {
 
 	parallelRows(h, func(y0, y1 int) {
 		for i := y0 * w * 4; i < y1*w*4; i += 4 {
-			op[i] = uint8(float32(ap[i])*ta + float32(bp[i])*tb)
-			op[i+1] = uint8(float32(ap[i+1])*ta + float32(bp[i+1])*tb)
-			op[i+2] = uint8(float32(ap[i+2])*ta + float32(bp[i+2])*tb)
+			op[i] = uint8(float32(ap[i])*ta + float32(bp[i])*tb + 0.5)
+			op[i+1] = uint8(float32(ap[i+1])*ta + float32(bp[i+1])*tb + 0.5)
+			op[i+2] = uint8(float32(ap[i+2])*ta + float32(bp[i+2])*tb + 0.5)
 			op[i+3] = 255
 		}
 	})
@@ -6247,22 +6674,33 @@ func mirrorCoord(x float64, n int) float64 {
 	return x
 }
 
-// newFlowImage box-downsamples a compact byte field (W x H) to w x h and
-// histogram-equalizes it (rank / n) so matching ignores tonal differences.
-func newFlowImage(lum []byte, W, H, w, h int) flowImage {
+// newFlowImage box-downsamples key k's structure field (W x H) to w x h and
+// histogram-equalizes it with tie-averaged mid-ranks so matching ignores tonal differences.
+func newFlowImage(key *morphKey, w, h int) flowImage {
+	W, H := key.w, key.h
 	fi := flowImage{w: w, h: h, p: make([]float64, w*h)}
 	parallelRows(h, func(ya, yb int) {
 		for y := ya; y < yb; y++ {
 			sy0, sy1 := y*H/h, maxInt((y+1)*H/h, y*H/h+1)
 			for x := 0; x < w; x++ {
 				sx0, sx1 := x*W/w, maxInt((x+1)*W/w, x*W/w+1)
-				acc := 0
-				for sy := sy0; sy < sy1; sy++ {
-					for sx := sx0; sx < sx1; sx++ {
-						acc += int(lum[sy*W+sx])
+				if key.lumF != nil {
+					var acc float64
+					for sy := sy0; sy < sy1; sy++ {
+						for sx := sx0; sx < sx1; sx++ {
+							acc += float64(key.lumF[sy*W+sx]) * 255.0
+						}
 					}
+					fi.p[y*w+x] = acc / float64((sy1-sy0)*(sx1-sx0))
+				} else {
+					acc := 0
+					for sy := sy0; sy < sy1; sy++ {
+						for sx := sx0; sx < sx1; sx++ {
+							acc += int(key.lum[sy*W+sx])
+						}
+					}
+					fi.p[y*w+x] = float64(acc) / float64((sy1-sy0)*(sx1-sx0))
 				}
-				fi.p[y*w+x] = float64(acc) / float64((sy1-sy0)*(sx1-sx0))
 			}
 		}
 	})
@@ -6272,8 +6710,18 @@ func newFlowImage(lum []byte, W, H, w, h int) flowImage {
 	}
 	sort.Slice(idx, func(a, b int) bool { return fi.p[idx[a]] < fi.p[idx[b]] })
 	eq := make([]float64, len(fi.p))
-	for r, i := range idx {
-		eq[i] = float64(r) / float64(maxInt(len(idx)-1, 1))
+	den := float64(maxInt(len(idx)-1, 1))
+	for r0 := 0; r0 < len(idx); {
+		v0 := fi.p[idx[r0]]
+		r1 := r0 + 1
+		for r1 < len(idx) && math.Abs(fi.p[idx[r1]]-v0) <= 1e-9 {
+			r1++
+		}
+		mid := 0.5 * float64(r0+r1-1) / den
+		for r := r0; r < r1; r++ {
+			eq[idx[r]] = mid
+		}
+		r0 = r1
 	}
 	fi.p = eq
 	return fi
@@ -6550,7 +6998,7 @@ func newMorphFlows(a, b *morphKey) (fab, fba flowField) {
 	w := maxInt(int(math.Round(float64(a.w)*scale)), 1)
 	h := maxInt(int(math.Round(float64(a.h)*scale)), 1)
 	prep := func(k *morphKey) flowImage {
-		fi := newFlowImage(k.lum, k.w, k.h, w, h)
+		fi := newFlowImage(k, w, h)
 		fi.p = blurPlane(fi.p, w, h, flowBlur)
 		return fi
 	}
@@ -6660,7 +7108,7 @@ func morphFrame(a, b *morphKey, fab, fba flowField, t float64, width, height int
 	const hb = 4096
 	var hist [hb + 1]int
 	for _, v := range blend {
-		hist[int(v/255.0*hb)]++
+		hist[clampi(int(clampF(v, 0, 255)/255.0*hb), 0, hb)]++
 	}
 	var cdf [hb + 1]float64
 	cum := 0
@@ -6677,14 +7125,27 @@ func morphFrame(a, b *morphKey, fab, fba flowField, t float64, width, height int
 	}
 	parallelRows(H, func(ya, yb int) {
 		for i := ya * W; i < yb*W; i++ {
-			q := cdf[minInt(int(blend[i]/255.0*hb), hb)] * morphQBins
-			qi := minInt(int(q), morphQBins-1)
+			pos := clampF(blend[i]/255.0*hb, 0, hb)
+			ci := int(pos)
+			cdfVal := cdf[hb]
+			if ci < hb {
+				cf := pos - float64(ci)
+				cdfVal = cdf[ci]*(1-cf) + cdf[ci+1]*cf
+			}
+			qf := clampF(cdfVal*float64(morphQBins-1), 0, float64(morphQBins-1))
+			q0 := int(qf)
+			q1 := minInt(q0+1, morphQBins-1)
+			qr := qf - float64(q0)
 			if useF {
-				v := a.quantF[qi]*(1-t) + b.quantF[qi]*t
+				va := a.quantF[q0]*(1-qr) + a.quantF[q1]*qr
+				vb := b.quantF[q0]*(1-qr) + b.quantF[q1]*qr
+				v := va*(1-t) + vb*t
 				lumF[i] = float32(clampF(v, 0, 255) / 255)
 				continue
 			}
-			v := a.quant[qi]*(1-t) + b.quant[qi]*t
+			va := a.quant[q0]*(1-qr) + a.quant[q1]*qr
+			vb := b.quant[q0]*(1-qr) + b.quant[q1]*qr
+			v := va*(1-t) + vb*t
 			lum[i] = byte(clampF(v+0.5, 0, 255))
 		}
 	})
@@ -6702,6 +7163,30 @@ func morphFrame(a, b *morphKey, fab, fba flowField, t float64, width, height int
 		img = downsampleImage(img, width, height)
 	}
 	return img
+}
+
+// lerpFrozenChroma transfers or interpolates frozen chroma bounds between two
+// captured endpoint genomes so chroma normalization never interpolates toward
+// the zero stats of an inactive (ChromaStrength <= 0.001) endpoint.
+func lerpFrozenChroma(interp *Genome, ga, gb Genome, e float64) {
+	hasA := ga.ChromaStrength > 0.001 && ga.chromaHi > ga.chromaLo
+	hasB := gb.ChromaStrength > 0.001 && gb.chromaHi > gb.chromaLo
+	switch {
+	case hasA && hasB:
+		interp.chromaFix = true
+		interp.chromaLo = ga.chromaLo + (gb.chromaLo-ga.chromaLo)*e
+		interp.chromaHi = ga.chromaHi + (gb.chromaHi-ga.chromaHi)*e
+		interp.chromaMean = ga.chromaMean + (gb.chromaMean-ga.chromaMean)*e
+		interp.chromaSD = ga.chromaSD + (gb.chromaSD-ga.chromaSD)*e
+	case hasA:
+		interp.chromaFix = true
+		interp.chromaLo, interp.chromaHi = ga.chromaLo, ga.chromaHi
+		interp.chromaMean, interp.chromaSD = ga.chromaMean, ga.chromaSD
+	case hasB:
+		interp.chromaFix = true
+		interp.chromaLo, interp.chromaHi = gb.chromaLo, gb.chromaHi
+		interp.chromaMean, interp.chromaSD = gb.chromaMean, gb.chromaSD
+	}
 }
 
 func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
@@ -6972,6 +7457,7 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 		}
 		clean := func(g Genome) Genome {
 			g.MutationRate, g.MutationPower = 0, 0
+			g.motionPeriod = period
 			return g
 		}
 		// motionOf is cell i's live motion: its own drift direction when
@@ -6997,21 +7483,29 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Frozen normalization: each cell's min-max / percentile range (or
-		// rank quantile table) is captured at its start frame and reused
-		// for all its frames (the capture render IS that first frame, so
-		// it is reused too), so moving content does not pump the brightness.
+		// Frozen normalization & tile stats: each cell's normalization range,
+		// quantile table, canonical stats, and chroma stats are captured at its
+		// start frame and reused for all its frames (the capture render IS
+		// that first frame, so it stays bit-identical and gets reused too).
 		ranges := make([][2]float64, n)
 		quants := make([][]float64, n)
+		canonStats := make([][2]float64, n)
+		chromaRanges := make([][2]float64, n)
+		chromaStats := make([][2]float64, n)
 		first := make([]*image.RGBA, n)
 		parallelLimit(n, workers, func(i int) {
 			g := animateGenome(clean(genomes[i]), motionOf(i), tau(startOf(i)))
 			g.normCapture, g.normCaptureQuant, g.tileCache = &ranges[i], &quants[i], caches[i]
+			g.canonCapture = &canonStats[i]
+			g.chromaCapture, g.chromaStatsCapture = &chromaRanges[i], &chromaStats[i]
 			first[i] = renderEndpoint(g)
 		})
 		live := func(i, f int) Genome {
 			g := animateGenome(clean(genomes[i]), motionOf(i), tau(f))
 			g.normFix, g.normLo, g.normHi, g.normQuant = true, ranges[i][0], ranges[i][1], quants[i]
+			g.canonFix, g.canonMean, g.canonSD = true, canonStats[i][0], canonStats[i][1]
+			g.chromaFix, g.chromaLo, g.chromaHi = true, chromaRanges[i][0], chromaRanges[i][1]
+			g.chromaMean, g.chromaSD = chromaStats[i][0], chromaStats[i][1]
 			g.tileCache = caches[i]
 			return g
 		}
@@ -7063,7 +7557,8 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 				}
 				seg := &morphSeg{left: int32(trans)}
 				setup := func() {
-					ss := supersampleFactor(genomes[a], fieldTile, req.Width, req.Height)
+					ss := maxInt(supersampleFactor(genomes[a], fieldTile, req.Width, req.Height),
+						supersampleFactor(genomes[b], fieldTile, req.Width, req.Height))
 					cw, ch := req.Width*ss, req.Height*ss
 					seg.keyA = newMorphKey(live(a, tA), req.Width, req.Height, cw, ch)
 					seg.keyB = newMorphKey(live(b, tB), req.Width, req.Height, cw, ch)
@@ -7087,8 +7582,31 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 				}
 			default: // params
 				classic, structDiffers, fadeOnly := pairBridge(genomes[a], genomes[b])
+				needBridge := structDiffers || (genomes[a].Seed != genomes[b].Seed && (req.Motion.Morph > 0 || req.Motion.Flow > 0))
+				tA, tB := f-1, f+trans
+				if hold == 0 {
+					tA = f
+				}
+				effDrift := func(idx int, t float64) (u, v, du, dv float64) {
+					m := motionOf(idx)
+					if m.Drift <= 0 || genomes[idx].LumaRef != "" {
+						return 0, 0, 0, 0
+					}
+					d := driftDirs[((m.DriftDir%8)+8)%8]
+					vx, vy := float64(d[0]*m.Drift), float64(d[1]*m.Drift)
+					return vx * t, vy * t, vx, vy
+				}
+				spanTau := tau(tB) - tau(tA)
+				p0U, p0V, v0U, v0V := effDrift(a, tau(tA))
+				p1RawU, p1RawV, v1U, v1V := effDrift(b, tau(tB))
+				m0U, m0V := v0U*spanTau, v0V*spanTau
+				m1U, m1V := v1U*spanTau, v1V*spanTau
+				p1U := p1RawU + math.Round(p0U+0.5*(m0U+m1U)-p1RawU)
+				p1V := p1RawV + math.Round(p0V+0.5*(m0V+m1V)-p1RawV)
+
 				for k := 0; k < trans; k++ {
-					e, fr := clampF(easeFunc(progress(k)), 0, 1), f
+					s := progress(k)
+					e, fr := clampF(easeFunc(s), 0, 1), f
 					add(func() *image.RGBA {
 						if fadeOnly {
 							return blendImages(renderLive(a, fr), renderLive(b, fr), e)
@@ -7098,6 +7616,19 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 						interp.tileCache = nil // interpolated genes: nothing to share
 						interp.normLo = ga.normLo + (gb.normLo-ga.normLo)*e
 						interp.normHi = ga.normHi + (gb.normHi-ga.normHi)*e
+						interp.canonFix = true
+						interp.canonMean = ga.canonMean + (gb.canonMean-ga.canonMean)*e
+						interp.canonSD = ga.canonSD + (gb.canonSD-ga.canonSD)*e
+						lerpFrozenChroma(&interp, ga, gb, e)
+						if interp.LumaRef == "" {
+							s2 := s * s
+							s3 := s2 * s
+							h00, h10, h01, h11 := 2*s3-3*s2+1, s3-2*s2+s, -2*s3+3*s2, s3-s2
+							interp.driftU = h00*p0U + h10*m0U + h01*p1U + h11*m1U
+							interp.driftV = h00*p0V + h10*m0V + h01*p1V + h11*m1V
+						} else {
+							interp.driftU, interp.driftV = 0, 0
+						}
 						if interp.NormMode == 2 && len(ga.normQuant) > 0 && len(gb.normQuant) == len(ga.normQuant) {
 							q := make([]float64, len(ga.normQuant))
 							for qi := range q {
@@ -7109,9 +7640,9 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 							interp.phaseTo, interp.phaseBlend = gb.phases(), e
 						}
 						img := renderEndpoint(interp)
-						if structDiffers {
-							if frac := (e - 0.7) / 0.3; frac > 0 {
-								img = blendImages(img, renderLive(b, fr), math.Pow(frac, 1.5))
+						if needBridge {
+							if w := smoothstep01((e - 0.55) / 0.45); w > 0 {
+								img = blendImages(img, renderLive(b, fr), w)
 							}
 						}
 						return img
@@ -7173,7 +7704,8 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 		for frame := 0; frame < req.Frames; frame++ {
 			seg, t := segmentAt(frame)
 			if seg != curSeg {
-				ss := supersampleFactor(genomes[seg], fieldTile, req.Width, req.Height)
+				ss := maxInt(supersampleFactor(genomes[seg], fieldTile, req.Width, req.Height),
+					supersampleFactor(genomes[seg+1], fieldTile, req.Width, req.Height))
 				cw, ch := req.Width*ss, req.Height*ss
 				if keyB != nil && seg == curSeg+1 && keyB.w == cw && keyB.h == ch {
 					keyA = keyB
@@ -7238,24 +7770,36 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 		//   3. the NEXT segment mirrors that dissolve over its first 30%,
 		//      leaving the same true render, so chained segments meet
 		//      seamlessly at the keyframe.
+		type paramEndpoint struct {
+			rng, canon, chRng, chStat [2]float64
+			quant                     []float64
+			img                       *image.RGBA
+		}
+		captureParamEnd := func(g Genome) paramEndpoint {
+			var ep paramEndpoint
+			g.MutationRate, g.MutationPower = 0, 0
+			g.normCapture, g.normCaptureQuant = &ep.rng, &ep.quant
+			g.canonCapture = &ep.canon
+			g.chromaCapture, g.chromaStatsCapture = &ep.chRng, &ep.chStat
+			ep.img = renderEndpoint(g)
+			return ep
+		}
 		type paramSegment struct {
 			a, b          Genome
 			classicPair   bool
 			structDiffers bool
-			imgTrueB      *image.RGBA
-			// fadeOnly: reaction-diffusion is chaotic, so interpolating
-			// any gene that feeds it (or its phases) would make the grown
-			// pattern rearrange from frame to frame. Such segments cross-
-			// fade between the two true renders instead.
-			fadeOnly bool
-			imgTrueA *image.RGBA
+			fadeOnly      bool
+			epA, epB      paramEndpoint
 		}
-		newParamSegment := func(a, b Genome) paramSegment {
+		newParamSegment := func(a, b Genome, carry *paramEndpoint) paramSegment {
 			ps := paramSegment{a: a, b: b}
 			ps.classicPair, ps.structDiffers, ps.fadeOnly = pairBridge(a, b)
-			if ps.structDiffers {
-				ps.imgTrueB = renderEndpoint(b)
+			if carry != nil {
+				ps.epA = *carry
+			} else {
+				ps.epA = captureParamEnd(a)
 			}
+			ps.epB = captureParamEnd(b)
 			return ps
 		}
 
@@ -7270,16 +7814,15 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 			seg, t := segmentAt(frame)
 			if seg != curSeg {
 				lead = nil
-				if curSeg >= 0 && ps.structDiffers {
-					lead = ps.imgTrueB
-				}
-				ps = newParamSegment(genomes[seg], genomes[seg+1])
-				if ps.fadeOnly {
-					ps.imgTrueA = lead
-					if ps.imgTrueA == nil {
-						ps.imgTrueA = renderEndpoint(ps.a)
+				var carry *paramEndpoint
+				if curSeg >= 0 {
+					if ps.structDiffers {
+						lead = ps.epB.img
 					}
+					prevB := ps.epB
+					carry = &prevB
 				}
+				ps = newParamSegment(genomes[seg], genomes[seg+1], carry)
 				curSeg = seg
 			}
 			// Bug 2 fix: clamp so overshoot easings cannot extrapolate.
@@ -7288,23 +7831,33 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 			var img *image.RGBA
 			if frame == req.Frames-1 {
 				// True endpoint: the sequence always finishes at the last cell.
-				if ps.imgTrueB != nil {
-					img = ps.imgTrueB
-				} else {
-					img = renderEndpoint(ps.b)
-				}
+				img = ps.epB.img
 			} else if ps.fadeOnly {
-				img = blendImages(ps.imgTrueA, ps.imgTrueB, eased)
+				img = blendImages(ps.epA.img, ps.epB.img, eased)
 			} else {
 				interp := interpolateGenomes(ps.a, ps.b, eased)
 				interp.MutationRate = 0
 				interp.MutationPower = 0
-				// Bug 8 fix: rank-equalize / percentile normalization
-				// re-derives its statistics per frame and reshuffles
-				// pixel ranks on tiny field changes — the dominant
-				// frame-to-frame flicker source. Min-max is temporally
-				// stable.
-				interp.NormMode = 0
+				interp.normFix = true
+				interp.normLo = ps.epA.rng[0] + (ps.epB.rng[0]-ps.epA.rng[0])*eased
+				interp.normHi = ps.epA.rng[1] + (ps.epB.rng[1]-ps.epA.rng[1])*eased
+				interp.canonFix = true
+				interp.canonMean = ps.epA.canon[0] + (ps.epB.canon[0]-ps.epA.canon[0])*eased
+				interp.canonSD = ps.epA.canon[1] + (ps.epB.canon[1]-ps.epA.canon[1])*eased
+				gaStats := ps.a
+				gaStats.chromaLo, gaStats.chromaHi = ps.epA.chRng[0], ps.epA.chRng[1]
+				gaStats.chromaMean, gaStats.chromaSD = ps.epA.chStat[0], ps.epA.chStat[1]
+				gbStats := ps.b
+				gbStats.chromaLo, gbStats.chromaHi = ps.epB.chRng[0], ps.epB.chRng[1]
+				gbStats.chromaMean, gbStats.chromaSD = ps.epB.chStat[0], ps.epB.chStat[1]
+				lerpFrozenChroma(&interp, gaStats, gbStats, eased)
+				if interp.NormMode == 2 && len(ps.epA.quant) > 0 && len(ps.epB.quant) == len(ps.epA.quant) {
+					q := make([]float64, len(ps.epA.quant))
+					for qi := range q {
+						q[qi] = ps.epA.quant[qi] + (ps.epB.quant[qi]-ps.epA.quant[qi])*eased
+					}
+					interp.normQuant = q
+				}
 				if ps.classicPair {
 					interp.phaseTo = ps.b.phases()
 					interp.phaseBlend = eased
@@ -7318,9 +7871,8 @@ func handleRenderAnimation(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if ps.structDiffers {
-					frac := (eased - bridgeStart) / (1.0 - bridgeStart)
-					if frac > 0 {
-						img = blendImages(img, ps.imgTrueB, math.Pow(frac, 1.5))
+					if w := smoothstep01((eased - bridgeStart) / (1.0 - bridgeStart)); w > 0 {
+						img = blendImages(img, ps.epB.img, w)
 					}
 				}
 			}

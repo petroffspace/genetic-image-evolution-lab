@@ -2545,3 +2545,139 @@ func TestRenderImagePixelPerfect(t *testing.T) {
 		t.Fatalf("saved filename = %q, want prefix %q", base, wantPrefix)
 	}
 }
+
+func TestAnimationTemporalSmoothness(t *testing.T) {
+	// Construct worst-case genomes that used to trigger FFT RNG desync,
+	// flowTurns jumps, BreakFreq amplitude cliffs, LIC integer radius/length
+	// stepping, Worley mosaic terrace flashing, and chroma normalization wobble.
+	mkBase := func(seed int64) Genome {
+		return Genome{
+			Seed:           seed,
+			Exponent:       2.1,
+			ExponentHi:     3.6,
+			BreakFreq:      0.24,
+			BandLimit:      0.55,
+			AxisStretch:    0.51, // crosses 0.5 during Morph
+			SpecRot:        0.7,
+			Gamma:          1.1,
+			Colorfulness:   0.85,
+			ChromaStrength: 0.36,
+			ReliefAngle:    1.1,
+			ReliefStrength: 0.28,
+			ConeAngle:      0.9,
+			ConeWidth:      0.55,
+			DomainWarp:     0.16,
+			WarpScale:      3.0,
+			WarpNest:       1,
+			NormMode:       2,
+			RenderVersion:  renderVersion,
+			PalA:           [3]float64{0.5, 0.5, 0.5},
+			PalB:           [3]float64{0.5, 0.5, 0.5},
+			PalC:           [3]float64{1.0, 1.0, 1.0},
+			PalD:           [3]float64{0.0, 0.33, 0.67},
+		}
+	}
+
+	checkLoopSmooth := func(name string, g Genome, frames int, motion map[string]interface{}) {
+		t.Helper()
+		state = NewAppState(t.TempDir())
+		state.cells[0].Genome = g
+		code, errMsg, imgs := runAnimation(t, map[string]interface{}{
+			"source_cells": []int{0},
+			"hold_frames":  frames,
+			"fps":          24,
+			"width":        160,
+			"height":       90,
+			"easing":       "linear",
+			"mode":         "params",
+			"motion":       motion,
+		})
+		if code != 200 || len(imgs) != frames {
+			t.Fatalf("%s: runAnimation code=%d (%s) frames=%d, want %d", name, code, errMsg, len(imgs), frames)
+		}
+		st := append(steps(imgs), meanAbsDiff(imgs[len(imgs)-1], imgs[0]))
+		med := median(st)
+		if med < 0.05 {
+			t.Fatalf("%s: animation did not visibly move (median step %.4f)", name, med)
+		}
+		var maxStep, jerkSum float64
+		for i, s := range st {
+			if s > maxStep {
+				maxStep = s
+			}
+			jerkSum += math.Abs(st[(i+1)%len(st)] - s)
+		}
+		meanJerk := jerkSum / float64(len(st))
+		t.Logf("%s: medStep=%.3f maxStep=%.3f (%.2fx) meanJerk=%.3f (%.2fx)",
+			name, med, maxStep, maxStep/med, meanJerk, meanJerk/med)
+		if maxStep > 1.8*med {
+			t.Errorf("%s: step spike maxStep=%.3f > 1.8*median (%.3f)", name, maxStep, 1.8*med)
+		}
+		if meanJerk > 0.85*med {
+			t.Errorf("%s: high temporal jerk meanJerk=%.3f > 0.85*median (%.3f)", name, meanJerk, 0.85*med)
+		}
+	}
+
+	gLic1 := mkBase(101)
+	gLic1.Lic = LicSpec{Mode: 1, Length: 22.5, Mix: 0.35, FlowScale: 3.0, Smooth: 12.5, Width: 1}
+	gLic1.Curl = CurlSpec{Mode: 1, Steps: 3, Strength: 0.025, Scale: 2.8, Mix: 0.45}
+	gLic1.Iso = IsoSpec{Mode: 2, Count: 5.0, Sharpness: 1.4, Mix: 0.25}
+	checkLoopSmooth("hold_lic1_curl1_iso_chroma", gLic1, 48,
+		map[string]interface{}{"flow": 0.5, "morph": 1.5, "drift": 1, "drift_dir": 0, "color": 0})
+
+	gWorleyMosaic := mkBase(202)
+	gWorleyMosaic.Transform = 3
+	gWorleyMosaic.TerraceLevels = 7.0
+	gWorleyMosaic.Cell = CellSpec{Mode: 3, Density: 11, Jitter: 0.85, Mix: 0.9}
+	gWorleyMosaic.Lic = LicSpec{Mode: 2, Length: 24.0, Mix: 0.28, FlowScale: 3.5, Smooth: 16.0, Width: 1}
+	gWorleyMosaic.Curl = CurlSpec{Mode: 2, Steps: 3, Strength: 0.02, Scale: 3.3, Mix: 0.4}
+	gWorleyMosaic.Irid = IridSpec{Mode: 2, Strength: 0.35, Shininess: 4.0, Thickness: 2.2, HuePhase: 0.3}
+	checkLoopSmooth("hold_worley3_terrace_lic2_curl2_irid", gWorleyMosaic, 48,
+		map[string]interface{}{"flow": 1.0, "morph": 1.0, "drift": 0, "color": 1})
+
+	// Multi-cell transition tests: opposing drift_dirs, mixed NormMode (2 -> 0),
+	// one cell with ChromaStrength>0 and the next with 0, active Flow + Morph.
+	gB := mkBase(303)
+	gB.NormMode = 0
+	gB.ChromaStrength = 0
+	gB.Transform = 1
+	gB.Cell = CellSpec{Mode: 1, Density: 8, Jitter: 0.7, Mix: 0.5}
+	gB.AxisStretch = 1.65
+	gB.SpecRot = 2.4
+
+	for _, mode := range []string{"params", "morph"} {
+		state = NewAppState(t.TempDir())
+		state.cells[0].Genome = gLic1
+		state.cells[1].Genome = gB
+		code, errMsg, imgs := runAnimation(t, map[string]interface{}{
+			"source_cells":      []int{0, 1},
+			"hold_frames":       10,
+			"transition_frames": 12,
+			"fps":               24,
+			"width":             160,
+			"height":            90,
+			"easing":            "inoutcubic",
+			"mode":              mode,
+			"drift_dirs":        []int{0, 4}, // opposing horizontal drift
+			"motion":            map[string]interface{}{"flow": 0.5, "morph": 0.5, "drift": 1, "color": 0},
+		})
+		if code != 200 || len(imgs) != 32 {
+			t.Fatalf("transition %s: code=%d (%s) frames=%d, want 32", mode, code, errMsg, len(imgs))
+		}
+		st := steps(imgs)
+		med := median(st)
+		if med < 0.05 {
+			t.Fatalf("transition %s: median step too low (%.4f)", mode, med)
+		}
+		var maxStep float64
+		for _, s := range st {
+			if s > maxStep {
+				maxStep = s
+			}
+		}
+		t.Logf("transition %s: medStep=%.3f maxStep=%.3f (%.2fx)", mode, med, maxStep, maxStep/med)
+		if maxStep > 2.2*med {
+			t.Errorf("transition %s: step spike maxStep=%.3f > 2.2*median (%.3f)", mode, maxStep, 2.2*med)
+		}
+	}
+}
